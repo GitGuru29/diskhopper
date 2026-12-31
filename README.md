@@ -39,7 +39,7 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 # or run test binaries directly:
 ./build/tests/core_tests      # 98 checks (scanner, classifier, cleaner, cancel, launchd schedule)
-./build/tests/bridge_tests    # 16 checks (C bridge, dedupe, allowlist, cancel, gates)
+./build/tests/bridge_tests    # 38 checks (C bridge, dedupe, allowlist, cancel, gates, schedule bridge)
 ```
 
 Optional CLI install (so scheduled jobs point at a stable binary instead of `build/`):
@@ -80,7 +80,7 @@ diskhopper schedule uninstall --yes                    # unload + remove the Lau
 | `--interval T` | `schedule install` | Run interval in seconds or suffixed (`30m`, `12h`, `7d`); default `86400` (24h), minimum `300` (5m) |
 | `--label NAME` | `schedule` | LaunchAgent label (default `com.diskhopper.auto`; letters/digits/`.`/`-`, no `..`) |
 | `--binary FILE` | `schedule install` | Binary path written into the plist (default: current executable's canonical path) |
-| `--run-at-load` | `schedule install` | Also set `RunAtLoad` so the job runs when loaded at login (default: off) |
+| `--run-at-load` | `schedule install` | Also set `RunAtLoad` so launchd runs the job as soon as it is loaded (on bootstrap and at login) (default: off) |
 | `--agents-dir DIR` | `schedule` | Override `~/Library/LaunchAgents` directory |
 
 ### Exit codes and JSON refusals
@@ -146,7 +146,9 @@ See [docs/SCHEDULING.md](docs/SCHEDULING.md) for full `status` fields, JSON sche
 bash scripts/build_macos_app.sh
 ```
 
-This renders the vector logo and `.icns`, builds the release SwiftUI executable via SwiftPM, assembles and ad-hoc code-signs `build/app-bundle/Diskhopper.app`, and produces a drag-and-drop DMG (`Diskhopper-0.6.0-macOS-arm64.dmg`) with an `/Applications` symlink and volume icon.
+This renders the vector logo and `.icns`, builds the C++ `diskhopper` CLI via CMake and the release SwiftUI executable via SwiftPM, places the CLI inside `Diskhopper.app/Contents/Helpers/diskhopper` (in `Helpers/`, not `MacOS/`, to avoid a case-insensitive filename collision with `Diskhopper` on default APFS), ad-hoc code-signs the inner CLI first and then the outer `.app`, verifies the signature (`codesign --verify --deep --strict`), smoke-tests the bundled CLI, and produces a drag-and-drop DMG (`Diskhopper-0.6.0-macOS-arm64.dmg`) with an `/Applications` symlink and volume icon.
+
+Because the CLI is bundled at a fixed relative location inside the `.app`, schedules created by the app point to `Diskhopper.app/Contents/Helpers/diskhopper` — a stable path that doesn't break when `build/` is deleted (keep `Diskhopper.app` in `/Applications` so that path stays put).
 
 Run or install it:
 
@@ -155,7 +157,23 @@ open build/app-bundle/Diskhopper.app
 # or copy to /Applications/Diskhopper.app and open from Spotlight/Launchpad
 ```
 
-The bundle is ad-hoc signed for local use (not notarized), so macOS Gatekeeper may ask you to right-click **Open** on first launch. All safety gates still apply inside the GUI; for scheduled/unattended use prefer the CLI.
+The bundle is ad-hoc signed for local use (not notarized), so macOS Gatekeeper may ask you to right-click **Open** on first launch. All safety gates apply inside the GUI, including scheduled runs.
+
+### Using `diskhopper` in Terminal from the app (Install CLI)
+
+DMG users get both the GUI and the CLI in one download — the CLI binary lives inside `Diskhopper.app/Contents/Helpers/diskhopper`. To call it directly from Terminal:
+
+1. Open **Diskhopper → Automation tab → Command-line tool**.
+2. Click **Install CLI**. This creates a symlink at `~/.local/bin/diskhopper` pointing to the bundled CLI (no `sudo`, no password). It never overwrites a non-symlink file you already have at that path, and never touches the app bundle itself.
+3. If `~/.local/bin` isn't on your `PATH` yet, click **Copy PATH command** and paste it into Terminal (or add `export PATH="$HOME/.local/bin:$PATH"` to `~/.zshrc`).
+
+In the app you can also **Remove Link** to delete just that symlink (logs and schedules are unaffected).
+
+You can also link to it manually if you prefer:
+```sh
+mkdir -p ~/.local/bin
+ln -sf /Applications/Diskhopper.app/Contents/Helpers/diskhopper ~/.local/bin/diskhopper
+```
 
 ### Development build via SwiftPM
 
@@ -193,8 +211,14 @@ Outputs:
 - **Cleaning & confirmation**: confirmation sheet states exact Trash vs permanent counts; `Delete SAFE permanently` is only enabled when Time Machine has a destination and SAFE items are checked. Only explicitly selected paths run through `dh_clean_items()`, which re-validates that every path belongs to the scan's cleanable allowlist, deduplicates overlaps, always sends REVIEW to Trash, and re-runs `Cleaner` delete-time protection, symlink, and Time Machine gates.
 - **Non-blocking result summary**: inline banner with items moved/deleted, bytes reclaimed, failure count and first error message, `Open Trash` shortcut when items went to Trash, and automatic post-clean rescan that preserves still-valid selections.
 - **Audit log**: every GUI clean session appends to `~/.diskhopper/audit.log` (click the footer audit button to reveal it in Finder).
+- **Automation tab** (always visible at the top, even before scanning finishes):
+  - **Command-line tool card**: shows the bundled CLI path, whether `~/.local/bin/diskhopper` is linked, and whether `~/.local/bin` appears on your `PATH`; buttons to **Install CLI** / **Re-link CLI**, **Remove Link** (removes only the symlink), and **Copy PATH command**.
+  - **Automatic cleanup (launchd) card**: live status badge (`Off`, `Enabled`, `Running`, or `Not loaded` when a plist exists on disk but isn't loaded), last exit code, parsed target/interval/categories/top-N/mode, and warnings (e.g. `--force` enabled, missing binary or target folder, unloaded plist).
+  - **Schedule settings**: interval presets (1h, 6h, 12h, Daily, Weekly — and displays any custom interval already in the plist), target folder (default `~`, with Browse or `Use scan path`), `REVIEW` and `SAFE` checkboxes, per-run item cap, `RunAtLoad` toggle (off by default; label explains it runs immediately on load as well as at login), and a `Permanently delete SAFE items` toggle that is disabled unless Time Machine has a backup destination.
+  - **Confirmed, non-surprising actions**: Enable/Update and Disable & Remove both show a confirmation dialog spelling out folder, interval, categories, Trash vs permanent behavior, binary path, and whether a run starts immediately. Enabling bootstraps `com.diskhopper.auto` via the C bridge (`dh_schedule_install`) without kickstarting a run (unless `RunAtLoad` is on, which launchd runs on load). **Run Now** is a separate, explicit button (`dh_schedule_kickstart` → `launchctl kickstart -k`). **Disable & Remove** (`dh_schedule_uninstall`) boots out the agent and removes its plist while keeping logs and audit history.
+  - The GUI never edits plists by hand: it calls the C bridge schedule API (`dh_schedule_manager_*`, `dh_schedule_status`, `dh_schedule_install`, `dh_schedule_uninstall`) which shares the exact `Schedule.cpp` implementation, validation, and rollback logic used by `diskhopper schedule`.
 
-The CLI remains the canonical reference for all safety invariants.
+The CLI and the C++ `Schedule` backend remain the canonical reference for all safety invariants.
 
 ## Benchmarks
 
@@ -210,14 +234,14 @@ Home scan counts 866k items including 31.7k symlinks; the previous single-thread
 ## Layout
 
 ```
-core/          C++17 libraries (scanner, rules, classifier, cleaner, platform + launchd schedule, safety, C bridge)
+core/          C++17 libraries (scanner, rules, classifier, cleaner, platform + launchd schedule, safety, C bridge incl. schedule bridge)
 cli/           diskhopper executable (scan, report, explain, clean, schedule)
-macos/         SwiftUI app sources, bundled logo resource, and AppBundle templates (Info.plist, AppIcon.icns)
+macos/         SwiftUI app sources (incl. AutomationView + ScheduleAutomation), bundled logo resource, and AppBundle templates
 assets/brand/  Brand logo PNG
-scripts/       render_icon.swift (logo/.icns generator) and build_macos_app.sh (.app + DMG packager)
+scripts/       render_icon.swift (logo/.icns generator) and build_macos_app.sh (bundles CLI in Contents/Helpers, signs, builds .app + DMG)
 rules/         (rule source data for generation)
 docs/          Design notes and scheduling guide
-tests/         core_tests (98 checks) and bridge_tests (16 checks) via CTest
+tests/         core_tests (98 checks) and bridge_tests (38 checks) via CTest
 ```
 
 ## Roadmap
@@ -227,7 +251,7 @@ tests/         core_tests (98 checks) and bridge_tests (16 checks) via CTest
 - v0.3 cleaner with Trash-first + Time Machine gate - done
 - v0.4 developer rule packs (pip/uv/brew/yarn/pnpm/bun/pods, codex/opencode/dart cache layout, .config/.docker/.netrc protection) - done
 - v0.5 SwiftUI app - done
-- v0.6 automation-ready CLI (JSON report/clean, structured refusals, `diskhopper schedule` launchd wrapper), launchd schedule guide, and refreshed SwiftUI UX (icon/branding, per-item selection, search, cancellable guarded scans, non-overlapping clean lists, auto-refresh, `.app`/DMG packaging) - done (see `docs/SCHEDULING.md`)
+- v0.6 automation-ready CLI (JSON report/clean, structured refusals, `diskhopper schedule` launchd wrapper), launchd schedule guide, GUI **Automation** tab (schedule toggle via C bridge + bundled CLI + **Install CLI** helper), and refreshed SwiftUI UX (icon/branding, per-item selection, search, cancellable guarded scans, non-overlapping clean lists, auto-refresh, `.app`/DMG packaging) - done (see `docs/SCHEDULING.md`)
 
 ### Next up
 

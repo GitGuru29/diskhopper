@@ -2,9 +2,32 @@
 
 Diskhopper enforces the same safety gates non-interactively as interactively: REVIEW → Trash, SAFE → Trash unless `--force` + a Time Machine backup destination are present; protections and symlink checks are re-evaluated at delete time on every run.
 
-The recommended way to set up a schedule is the built-in `diskhopper schedule` wrapper — no manual plist editing, no hard-coded `/Users/...` paths.
+There are two built-in ways to manage a schedule with no manual plist editing and no hard-coded `/Users/...` paths:
+1. **In the Diskhopper GUI**: open the **Automation** tab → **Automatic cleanup (launchd)** card.
+2. **In Terminal**: the `diskhopper schedule` subcommand (bundled inside `Diskhopper.app` or built with CMake).
 
-### 1. `diskhopper schedule` (recommended)
+Both call the exact same C++ backend (`core/platform/src/Schedule.cpp`) and enforce the exact same gates.
+
+### GUI: Automation tab (schedule toggle + bundled CLI)
+
+The SwiftUI app bundles the C++ CLI at `Diskhopper.app/Contents/Helpers/diskhopper` and exposes a dedicated **Automation** tab (in the top segmented picker, always reachable even while a scan is running).
+
+**Command-line tool card ("Install CLI"):**
+- Clicking **Install CLI** creates `~/.local/bin` if needed and makes `~/.local/bin/diskhopper` a **symlink** to `Diskhopper.app/Contents/Helpers/diskhopper` (resolved via `dh_bundled_cli_path()`; falls back to `build/cli/diskhopper` when running via `swift run` during development).
+- **No `sudo` or password prompt** — everything is inside your home directory.
+- **Never clobbers user binaries**: existing symlinks pointing elsewhere are re-pointed on Re-link, but a regular file at `~/.local/bin/diskhopper` is left untouched with an explanatory message.
+- Shows whether `~/.local/bin` is on your `PATH` (checking `PATH` and shell rc files like `~/.zshrc` / `~/.zprofile`) and offers a one-click **Copy PATH command** (`export PATH="$HOME/.local/bin:$PATH"`).
+- **Remove Link** deletes only the symlink at `~/.local/bin/diskhopper`.
+
+**Automatic cleanup (launchd) card:**
+- Queries status via `dh_schedule_status` on a background thread (so the UI never blocks on `launchctl print`).
+- Configure interval (1h / 6h / 12h / Daily / Weekly), folder (defaults to `~`, supports `~` expansion), categories (`REVIEW` / `SAFE`), max items per run (`topN`), `RunAtLoad` (default **off**), and `Permanently delete SAFE items` (`--force`, only enabled when Time Machine has a destination and auto-enables `SAFE`).
+- **Enable Automatic Cleanup** / **Update Schedule** opens a confirmation dialog summarizing all settings, then calls `dh_schedule_install` with `apply = 1` (writes plist atomically, `bootout` old if loaded, `enable` + `bootstrap`). It uses the bundled CLI binary path, so `ProgramArguments[0]` is stable. Install never calls `launchctl kickstart` — however, if you explicitly enable `RunAtLoad`, launchd itself runs the job as soon as it loads.
+- **Disable & Remove** asks for confirmation and calls `dh_schedule_uninstall` with `apply = 1` (unloads + removes plist, keeps logs and audit log).
+- **Run Now** calls `dh_schedule_kickstart` (`launchctl kickstart -k gui/<uid>/<label>`) only when you click it.
+- Surfaces status warnings (`--force` in scheduled args, plist exists but not loaded, missing binary/target folder) and provides an **Audit log** shortcut to reveal `~/.diskhopper/audit.log` in Finder.
+
+### 1. `diskhopper schedule` (CLI)
 
 ```sh
 diskhopper schedule install --dry-run                  # preview plan + plist (exit 0, touches nothing)
@@ -24,7 +47,7 @@ Defaults for `schedule install`:
 - **Cap per run**: `--top 10` items (sorted by largest allocated size first).
 - **Audit log**: `~/.diskhopper/audit.log` is always enabled for scheduled runs (`--audit FILE` overrides it; parent directory is created on install).
 - **Logs**: `~/Library/Logs/diskhopper-auto.log` (stdout) and `~/Library/Logs/diskhopper-auto.err` (stderr), or `<label>.log` / `<label>.err` when using a custom `--label`. Their parent directories are created on install.
-- **RunAtLoad**: `false` unless `--run-at-load` is passed. Installing never runs a cleanup immediately (`kickstart` is never invoked by `schedule install`).
+- **RunAtLoad**: `false` unless `--run-at-load` is passed. `schedule install` never invokes `launchctl kickstart`. Note that when `RunAtLoad` *is* `true`, launchd itself starts the job immediately upon `bootstrap`/load (as well as at login).
 - **Label**: `com.diskhopper.auto` unless `--label NAME` is passed. Labels are restricted to `[A-Za-z0-9.-]` starting with an alphanumeric and containing no `..`, so labels can never traverse outside `LaunchAgents`.
 
 Other `schedule` flags:
@@ -34,12 +57,14 @@ Other `schedule` flags:
 
 ### Keep the binary path stable
 
-If you install a schedule from `build/cli/diskhopper` and later run `rm -rf build`, the LaunchAgent's binary disappears and `schedule status` will warn about it. Prefer installing the binary to a stable prefix first:
+If you install a schedule from `build/cli/diskhopper` and later run `rm -rf build`, the LaunchAgent's binary disappears and `schedule status` will warn about it. Pick one of these stable locations:
 
-```sh
-cmake --install build --prefix ~/.local
-~/.local/bin/diskhopper schedule install --yes --binary ~/.local/bin/diskhopper --interval 12h
-```
+- **Bundled app CLI (recommended for DMG users)**: keep `Diskhopper.app` in `/Applications` and let schedules point to `/Applications/Diskhopper.app/Contents/Helpers/diskhopper` (this is what the GUI's Automation tab writes by default). Or link it into `~/.local/bin` with the GUI's **Install CLI** button (or manually) and pass `--binary ~/.local/bin/diskhopper`. Note: `~/.local/bin/diskhopper` created by **Install CLI** is a symlink into the `.app`; if you move or delete `Diskhopper.app`, the symlink breaks, whereas the resolved canonical path inside `/Applications/Diskhopper.app/...` is recorded directly when scheduling from the GUI.
+- **CMake install prefix**:
+  ```sh
+  cmake --install build --prefix ~/.local
+  ~/.local/bin/diskhopper schedule install --yes --binary ~/.local/bin/diskhopper --interval 12h
+  ```
 
 Do **not** run `schedule install` or `schedule uninstall` with `sudo` — LaunchAgents are per-user agents, and running cleanup as root bypasses user permissions. The wrapper refuses `--yes` when `geteuid() == 0` with code `root_not_allowed`.
 
@@ -63,6 +88,17 @@ What happens under the hood on `install --yes`:
 6. If loading fails, restores the previous plist contents (and re-bootstraps it only if it was loaded before), or removes the newly written plist if there wasn't one — then exits `1` with the launchctl error.
 
 `launchctl` is always executed via `posix_spawnp` with an explicit argument vector — never concatenated into a shell command.
+
+### C bridge API (used by SwiftUI)
+
+`core/bridge/include/diskhopper/bridge/diskhopper.h` exposes opaque C handles around the same `Schedule.cpp` functions:
+- `dh_schedule_manager_create(home_dir, agents_dir, launchctl_bin)` / `dh_schedule_manager_destroy` — `NULL`/empty arguments select real user defaults. Passing custom `home_dir`, `agents_dir`, and a mock `launchctl_bin` executable allows fully sandboxed testing without touching real `~/Library/LaunchAgents` or real `launchd` (all `launchctl` calls, including `print` and `kickstart`, go through the injected runner; default audit/log paths derive from `home_dir`).
+- `dh_schedule_status` + `dh_schedule_status_*` getters — read-only snapshot including parsed flags/target/interval/top-N/audit path and warnings.
+- `dh_schedule_install` / `dh_schedule_uninstall` → `DhScheduleResult` — `apply == 0` is a pure dry-run (zero file writes, zero `launchctl` calls); `apply != 0` enforces root refusal (`geteuid() == 0`), executable binary and existing target directory checks, label validation, and the Time Machine gate for `force` before touching launchd.
+- `dh_schedule_kickstart` — explicit `launchctl kickstart -k` only (never called by install).
+- `dh_bundled_cli_path` — resolves `<App>.app/Contents/Helpers/diskhopper` relative to the running executable (`Contents/MacOS/`), returning `""` when not running inside an app bundle with the helper present.
+
+`bridge_tests` covers this bridge against a temp home, temp `LaunchAgents` dir, and a mock `launchctl` shell script (38 checks total).
 
 ### `schedule status` fields and warnings
 
