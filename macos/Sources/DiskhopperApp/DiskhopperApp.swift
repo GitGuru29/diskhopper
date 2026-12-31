@@ -10,7 +10,7 @@ struct DiskhopperApp: App {
                 .environmentObject(model)
                 .frame(minWidth: 860, minHeight: 620)
         }
-        .defaultSize(width: 1040, height: 740)
+        .defaultSize(width: 1040, height: 820)
         .commands {
             CommandGroup(after: .sidebar) {
                 Button("Scan Folder…") {

@@ -80,6 +80,26 @@ final class DiskhopperModel: ObservableObject {
 
     @Published var permanentSafe = false
 
+    // Automation (launchd schedule + CLI install) state
+    @Published var scheduleStatus: ScheduleStatusInfo?
+    @Published var isScheduleBusy = false
+    @Published var scheduleError: String?
+    @Published var scheduleNotice: String?
+    @Published var scheduleFormSynced = false
+    @Published var scheduleInterval: UInt32 = 86400
+    @Published var scheduleTarget: String = NSHomeDirectory()
+    @Published var scheduleTopN = 10
+    @Published var scheduleCleanReview = true
+    @Published var scheduleCleanSafe = false
+    @Published var scheduleForce = false
+    @Published var scheduleRunAtLoad = false
+
+    @Published var cliInstalled = false
+    @Published var cliSymlinkTarget = ""
+    @Published var cliInPathHint = false
+    @Published var cliMessage: String?
+    @Published var cliMessageIsError = false
+
     private var engineBox: EngineBox?
     private var pendingScan: ScanBox?
     private var activeToken: TokenBox?

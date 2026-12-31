@@ -19,6 +19,7 @@ private enum BrandAssets {
 private enum DetailSection: String, CaseIterable, Identifiable {
     case cleanable = "Cleanable"
     case largest = "Largest folders"
+    case automation = "Automation"
     var id: String { rawValue }
 }
 
@@ -70,8 +71,9 @@ struct ContentView: View {
             } else {
                 Divider()
             }
+            sectionPickerBar
             contentArea
-            if model.scannedPath != nil {
+            if model.scannedPath != nil && detailSection != .automation {
                 Divider()
                 actionBar
             }
@@ -79,6 +81,8 @@ struct ContentView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .frame(minWidth: 860, minHeight: 620)
         .task {
+            model.refreshScheduleStatus()
+            model.refreshCliStatus()
             if model.scannedPath == nil && !model.isScanning {
                 model.scanDirectory()
             }
@@ -247,9 +251,28 @@ struct ContentView: View {
 
     // MARK: - Content
 
+    private var sectionPickerBar: some View {
+        HStack {
+            Picker("Section", selection: $detailSection) {
+                ForEach(DetailSection.allCases) { section in
+                    Text(section.rawValue).tag(section)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 400)
+            Spacer()
+        }
+        .padding(.horizontal, 20)
+        .padding(.top, 10)
+        .padding(.bottom, 2)
+    }
+
     @ViewBuilder
     private var contentArea: some View {
-        if model.scannedPath == nil {
+        if detailSection == .automation {
+            AutomationView()
+        } else if model.scannedPath == nil {
             if model.isScanning {
                 initialScanningView
             } else if let error = model.errorMessage {
@@ -269,20 +292,13 @@ struct ContentView: View {
                     summaryCards
                     divisionBar
 
-                    Picker("View", selection: $detailSection) {
-                        ForEach(DetailSection.allCases) { section in
-                            Text(section.rawValue).tag(section)
-                        }
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(maxWidth: 320)
-
                     switch detailSection {
                     case .cleanable:
                         cleanableSection
                     case .largest:
                         largestFoldersSection
+                    case .automation:
+                        EmptyView()
                     }
 
                     safetyFooter

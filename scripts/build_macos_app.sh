@@ -16,6 +16,16 @@ DMG_OUT="$ROOT/Diskhopper-${APP_VERSION}-macOS-${ARCH}.dmg"
 echo "==> Rendering icon and logo assets"
 swift scripts/render_icon.swift
 
+echo "==> Building C++ CLI (diskhopper)"
+JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+cmake -S "$ROOT" -B "$BUILD_DIR" -DCMAKE_BUILD_TYPE=Release >/dev/null
+cmake --build "$BUILD_DIR" --target diskhopper -j "$JOBS" >/dev/null
+CLI_BIN="$BUILD_DIR/cli/diskhopper"
+if [[ ! -x "$CLI_BIN" ]]; then
+  echo "error: C++ CLI binary not found at $CLI_BIN" >&2
+  exit 1
+fi
+
 echo "==> Building release SwiftUI app"
 swift build -c release --product DiskhopperApp
 BIN_PATH="$(swift build -c release --show-bin-path | tail -1)/DiskhopperApp"
@@ -26,8 +36,12 @@ fi
 
 echo "==> Assembling $APP_DIR"
 rm -rf "$BUILD_DIR/app-bundle"
-mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Resources"
+mkdir -p "$APP_DIR/Contents/MacOS" "$APP_DIR/Contents/Helpers" "$APP_DIR/Contents/Resources"
 cp "$BIN_PATH" "$APP_DIR/Contents/MacOS/Diskhopper"
+# Note: CLI goes in Contents/Helpers (not Contents/MacOS/diskhopper) because APFS is
+# case-insensitive by default and 'diskhopper' would collide with 'Diskhopper'.
+cp "$CLI_BIN" "$APP_DIR/Contents/Helpers/diskhopper"
+chmod 755 "$APP_DIR/Contents/Helpers/diskhopper"
 cp "$ROOT/macos/AppBundle/Info.plist" "$APP_DIR/Contents/Info.plist"
 cp "$ROOT/macos/AppBundle/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
 cp "$ROOT/macos/Sources/DiskhopperApp/Resources/logo.png" "$APP_DIR/Contents/Resources/logo.png"
@@ -40,9 +54,14 @@ fi
 
 plutil -lint "$APP_DIR/Contents/Info.plist"
 
-echo "==> Ad-hoc code signing (local distribution)"
-codesign --force --deep --sign - --timestamp=none "$APP_DIR"
+echo "==> Ad-hoc code signing (local distribution, inner binaries first)"
+codesign --force --sign - --timestamp=none "$APP_DIR/Contents/Helpers/diskhopper"
+codesign --force --sign - --timestamp=none "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
+
+echo "==> Smoke-testing bundled CLI"
+"$APP_DIR/Contents/Helpers/diskhopper" --version
+"$APP_DIR/Contents/Helpers/diskhopper" schedule status --json >/dev/null
 
 echo "==> Building DMG $DMG_OUT"
 rm -rf "$DMG_STAGE"
