@@ -31,7 +31,8 @@ let package = Package(
         .executableTarget(
             name: "DiskhopperApp",
             dependencies: ["DiskhopperCore"],
-            path: "macos/Sources/DiskhopperApp"
+            path: "macos/Sources/DiskhopperApp",
+            resources: [.process("Resources")]
         ),
     ]
 )
