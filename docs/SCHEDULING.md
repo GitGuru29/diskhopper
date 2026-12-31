@@ -55,6 +55,8 @@ launchctl unload ~/Library/LaunchAgents/com.diskhopper.auto.plist
 ```
 
 Notes:
+- Replace `/path/to/diskhopper`, `/Users/YOUR_USER`, and the log paths with real absolute paths (launchd does not expand `~`).
+- Add `--audit /Users/YOUR_USER/.diskhopper/audit.log` to `ProgramArguments` to append a per-path audit trail.
 - Never include `--safe --force` in an automatic schedule unless you have a verified, always-present Time Machine backup and fully understand the impact.
 - Keep the job non-interactive; gates still apply.
 - JSON output is ideal for log ingestion/monitoring.

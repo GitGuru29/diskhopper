@@ -171,6 +171,9 @@ ScanResult Scanner::scan(const std::filesystem::path& root,
             node.apparent += static_cast<uint64_t>(job.st.st_size);
         }
 
+        const bool cancelled_now =
+            options.should_cancel && options.should_cancel();
+
         std::error_code ec;
         auto it = std::filesystem::directory_iterator(job.dir, ec);
         if (ec) {
@@ -178,8 +181,13 @@ ScanResult Scanner::scan(const std::filesystem::path& root,
                 std::lock_guard<std::mutex> lock(shared_mu);
                 record_error(job.dir.string() + ": " + ec.message());
             }
-        } else {
+        } else if (!cancelled_now) {
+            size_t visited = 0;
             for (std::filesystem::directory_iterator end; it != end; it.increment(ec)) {
+                if (((++visited) & 0x3F) == 0 && options.should_cancel &&
+                    options.should_cancel()) {
+                    break;
+                }
                 if (ec) {
                     {
                         std::lock_guard<std::mutex> lock(shared_mu);
@@ -308,6 +316,7 @@ ScanResult Scanner::scan(const std::filesystem::path& root,
         thread.join();
     }
 
+    result.cancelled = options.should_cancel && options.should_cancel();
     result.stats.dir_count = tree->dir_count;
     result.stats.file_count = tree->file_count;
     result.stats.symlink_count = tree->symlink_count;

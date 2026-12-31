@@ -336,12 +336,48 @@ void test_cleaner() {
           "cleaner: canceled trash leaves target untouched");
 }
 
+void test_scan_cancel() {
+    fs::path root = fs::temp_directory_path() / "diskhopper_cancel_tests";
+    std::error_code ec;
+    fs::remove_all(root, ec);
+    for (int i = 0; i < 60; ++i) {
+        fs::path dir = root / ("dir_" + std::to_string(i)) / "sub";
+        fs::create_directories(dir, ec);
+        write_bytes(dir / "file.bin", 512);
+    }
+
+    dh::Scanner scanner;
+    dh::Scanner::Options immediate;
+    immediate.threads = 4;
+    immediate.should_cancel = []() { return true; };
+    dh::ScanResult cancelled = scanner.scan(root, immediate);
+    check(cancelled.cancelled, "scan cancel: immediate cancel flagged");
+    check(cancelled.tree != nullptr, "scan cancel: returns tree without deadlock");
+
+    int calls = 0;
+    dh::Scanner::Options partial;
+    partial.threads = 1;
+    partial.should_cancel = [&]() { return ++calls > 10; };
+    dh::ScanResult partial_result = scanner.scan(root, partial);
+    check(partial_result.tree != nullptr, "scan cancel: mid-scan cancel completes cleanly");
+
+    dh::Scanner::Options never;
+    never.threads = 2;
+    never.should_cancel = []() { return false; };
+    dh::ScanResult complete = scanner.scan(root, never);
+    check(!complete.cancelled && complete.stats.file_count == 60,
+          "scan cancel: non-cancelled scan counts all files");
+
+    fs::remove_all(root, ec);
+}
+
 }
 
 int main() {
     test_scan();
     test_classification();
     test_cleaner();
+    test_scan_cancel();
     std::printf("core_tests: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

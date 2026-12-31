@@ -49,6 +49,7 @@ struct ScanResult {
     std::filesystem::path root;
     uint64_t apparent = 0;
     uint64_t allocated = 0;
+    bool cancelled = false;
     ScanStats stats;
     std::vector<std::string> errors;
     std::unique_ptr<DirNode> tree;
@@ -59,11 +60,16 @@ using FileCallback = std::function<void(const FileEntry&)>;
 class Scanner {
 public:
     struct Options {
-        Options() : follow_symlinks(false), dedupe_hardlinks(true), threads(0) {}
+        Options()
+            : follow_symlinks(false),
+              dedupe_hardlinks(true),
+              threads(0),
+              should_cancel(nullptr) {}
 
         bool follow_symlinks;
         bool dedupe_hardlinks;
         size_t threads;
+        std::function<bool()> should_cancel;
     };
 
     ScanResult scan(const std::filesystem::path& root,

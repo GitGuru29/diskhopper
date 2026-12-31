@@ -10,3 +10,13 @@ target_link_libraries(core_tests PRIVATE
 )
 
 add_test(NAME core_tests COMMAND core_tests)
+
+add_executable(bridge_tests
+  bridge_tests.cpp
+)
+
+target_link_libraries(bridge_tests PRIVATE
+  diskhopper_bridge
+)
+
+add_test(NAME bridge_tests COMMAND bridge_tests)

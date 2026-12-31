@@ -6,8 +6,13 @@ namespace diskhopper {
 
 bool move_to_trash(const std::filesystem::path& path, std::string& error) {
     const std::string text = path.string();
+    // Pure C++ translation unit (also built by SwiftPM); keep CoreServices here
+    // rather than pulling Objective-C++ Foundation into the core library.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
     const OSStatus status = FSPathMoveObjectToTrashSync(
         text.c_str(), nullptr, kFSFileOperationDefaultOptions);
+#pragma clang diagnostic pop
     if (status == noErr) return true;
     if (status == userCanceledErr) {
         error = "trash operation was canceled: " + path.string();
