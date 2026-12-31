@@ -1,5 +1,6 @@
 add_library(diskhopper_bridge STATIC
   src/Bridge.cpp
+  src/ScheduleBridge.cpp
 )
 
 target_include_directories(diskhopper_bridge PUBLIC
