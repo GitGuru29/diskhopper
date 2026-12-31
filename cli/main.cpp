@@ -3,7 +3,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <map>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -13,6 +15,7 @@
 
 #include "diskhopper/classifier/Classifier.hpp"
 #include "diskhopper/cleaner/Cleaner.hpp"
+#include "diskhopper/platform/Schedule.hpp"
 #include "diskhopper/platform/Trash.hpp"
 #include "diskhopper/platform/UserPaths.hpp"
 #include "diskhopper/rules/CleanupRule.hpp"
@@ -32,6 +35,7 @@ bool stdout_is_tty() {
 
 struct Options {
     std::filesystem::path root = ".";
+    bool root_given = false;
     int max_depth = 2;
     int top_n = 10;
     int threads = 0;
@@ -45,6 +49,13 @@ struct Options {
     bool dry_run = false;
     bool yes = false;
     std::filesystem::path audit_path;
+    // schedule subcommand options
+    std::string schedule_sub;
+    uint32_t interval_seconds = diskhopper::kDefaultScheduleInterval;
+    std::string label = diskhopper::kDefaultScheduleLabel;
+    std::filesystem::path binary_path;
+    std::filesystem::path agents_dir;
+    bool run_at_load = false;
 };
 
 struct ParsedArgs {
@@ -68,27 +79,40 @@ void usage() {
         "  diskhopper report [OPTIONS] [PATH]\n"
         "  diskhopper explain [OPTIONS] [PATH]\n"
         "  diskhopper clean [OPTIONS] [PATH]\n"
+        "  diskhopper schedule <install|uninstall|status> [OPTIONS] [PATH]\n"
         "\n"
         "Commands:\n"
         "  scan         Scan a directory tree and report sizes\n"
         "  report       Classify storage as SAFE / REVIEW / PROTECTED\n"
         "  explain      Break down why a path uses its space\n"
         "  clean        Remove caches; REVIEW goes to Trash, SAFE only with --force\n"
+        "  schedule     Manage a per-user launchd cleanup agent (macOS)\n"
+        "\n"
+        "Schedule subcommands:\n"
+        "  install      Preview launchd agent (default; --yes writes and loads it)\n"
+        "               Defaults to --review, target ~, interval 24h, audit enabled\n"
+        "  uninstall    Preview removal (default; --yes unloads and removes plist)\n"
+        "  status       Show installed plist and live launchd state (read-only)\n"
         "\n"
         "Options:\n"
-        "  --depth N    Max tree depth to print (default 2)\n"
-        "  --top N      Top entries to list (default 10)\n"
-        "  --threads N  Scanner worker threads (default: CPU count)\n"
-        "  --json       Emit machine-readable JSON (scan/report/clean)\n"
-        "  --quiet, -q  Suppress human-readable output (errors go to stderr)\n"
-        "  --safe       Include SAFE items in a clean plan\n"
-        "  --review     Include REVIEW items in a clean plan\n"
-        "  --force      Permanently delete SAFE items (requires Time Machine)\n"
-        "  --dry-run    Show the plan without changing anything\n"
-        "  --audit FILE Append a session audit log to FILE\n"
-        "  --yes        Execute the plan (required to make changes)\n"
-        "  --help       Show this help\n"
-        "  --version    Show version\n",
+        "  --depth N      Max tree depth to print (default 2)\n"
+        "  --top N        Top entries to list / clean items cap (default 10)\n"
+        "  --threads N    Scanner worker threads (default: CPU count)\n"
+        "  --json         Emit machine-readable JSON (scan/report/clean/schedule)\n"
+        "  --quiet, -q    Suppress human-readable output (errors go to stderr)\n"
+        "  --safe         Include SAFE items in a clean plan\n"
+        "  --review       Include REVIEW items in a clean plan\n"
+        "  --force        Permanently delete SAFE items (requires Time Machine)\n"
+        "  --dry-run      Show the plan without changing anything\n"
+        "  --audit FILE   Append a session audit log to FILE\n"
+        "  --yes          Execute the plan / apply schedule changes\n"
+        "  --interval T   Schedule interval: seconds or 30m/12h/7d (default 24h, min 300s)\n"
+        "  --label NAME   Launchd label (default com.diskhopper.auto)\n"
+        "  --binary FILE  Absolute path to diskhopper binary written into the plist\n"
+        "  --agents-dir D Override ~/Library/LaunchAgents directory\n"
+        "  --run-at-load  Also run the scheduled job when loaded at login\n"
+        "  --help         Show this help\n"
+        "  --version      Show version\n",
         kVersion);
 }
 
@@ -110,33 +134,87 @@ std::string human(uint64_t bytes) {
     return buf;
 }
 
+bool parse_int_range(const char* text, int min_value, int max_value, int& out) {
+    if (text == nullptr || text[0] == '\0') return false;
+    std::string s(text);
+    size_t start = (s[0] == '-') ? 1 : 0;
+    if (start >= s.size()) return false;
+    for (size_t j = start; j < s.size(); ++j) {
+        if (s[j] < '0' || s[j] > '9') return false;
+    }
+    try {
+        size_t consumed = 0;
+        long value = std::stol(s, &consumed, 10);
+        if (consumed != s.size() || value < min_value || value > max_value) return false;
+        out = static_cast<int>(value);
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
+
 ParsedArgs parse_args(int argc, char** argv) {
     ParsedArgs out;
     for (int i = 1; i < argc; ++i) {
         std::string arg = argv[i];
-        if (arg == "scan" || arg == "report" || arg == "explain" || arg == "clean") {
+        if (arg == "scan" || arg == "report" || arg == "explain" || arg == "clean" ||
+            arg == "schedule") {
             out.command = arg;
+        } else if (out.command == "schedule" && out.opts.schedule_sub.empty() &&
+                   (arg == "install" || arg == "uninstall" || arg == "status")) {
+            out.opts.schedule_sub = arg;
         } else if (arg == "--depth") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "error: --depth requires a value\n");
+            if (i + 1 >= argc || !parse_int_range(argv[i + 1], 0, 1000, out.opts.max_depth)) {
+                std::fprintf(stderr, "error: --depth requires an integer between 0 and 1000\n");
                 out.ok = false;
                 return out;
             }
-            out.opts.max_depth = std::atoi(argv[++i]);
+            ++i;
         } else if (arg == "--top") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "error: --top requires a value\n");
+            if (i + 1 >= argc || !parse_int_range(argv[i + 1], 0, 1000000, out.opts.top_n)) {
+                std::fprintf(stderr, "error: --top requires an integer between 0 and 1000000\n");
                 out.ok = false;
                 return out;
             }
-            out.opts.top_n = std::atoi(argv[++i]);
+            ++i;
         } else if (arg == "--threads") {
-            if (i + 1 >= argc) {
-                std::fprintf(stderr, "error: --threads requires a value\n");
+            if (i + 1 >= argc || !parse_int_range(argv[i + 1], 0, 1024, out.opts.threads)) {
+                std::fprintf(stderr, "error: --threads requires an integer between 0 and 1024\n");
                 out.ok = false;
                 return out;
             }
-            out.opts.threads = std::atoi(argv[++i]);
+            ++i;
+        } else if (arg == "--interval") {
+            if (i + 1 >= argc ||
+                !diskhopper::parse_interval_seconds(argv[i + 1], out.opts.interval_seconds)) {
+                std::fprintf(stderr, "error: --interval expects seconds or a duration like 30m, 12h, 7d\n");
+                out.ok = false;
+                return out;
+            }
+            ++i;
+        } else if (arg == "--label") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "error: --label requires a value\n");
+                out.ok = false;
+                return out;
+            }
+            out.opts.label = argv[++i];
+        } else if (arg == "--binary") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "error: --binary requires a value\n");
+                out.ok = false;
+                return out;
+            }
+            out.opts.binary_path = argv[++i];
+        } else if (arg == "--agents-dir") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "error: --agents-dir requires a value\n");
+                out.ok = false;
+                return out;
+            }
+            out.opts.agents_dir = argv[++i];
+        } else if (arg == "--run-at-load") {
+            out.opts.run_at_load = true;
         } else if (arg == "--audit") {
             if (i + 1 >= argc) {
                 std::fprintf(stderr, "error: --audit requires a value\n");
@@ -167,7 +245,23 @@ ParsedArgs parse_args(int argc, char** argv) {
             out.ok = false;
             return out;
         } else {
+            if (out.command == "schedule") {
+                if (out.opts.schedule_sub.empty()) {
+                    std::fprintf(stderr, "error: expected schedule subcommand (install, uninstall, or status) before '%s'\n",
+                                 arg.c_str());
+                    out.ok = false;
+                    return out;
+                }
+                if (out.opts.root_given || arg == "install" || arg == "uninstall" ||
+                    arg == "status") {
+                    std::fprintf(stderr, "error: unexpected extra argument '%s' for schedule\n",
+                                 arg.c_str());
+                    out.ok = false;
+                    return out;
+                }
+            }
             out.opts.root = arg;
+            out.opts.root_given = true;
         }
     }
     return out;
@@ -202,7 +296,7 @@ void print_tree(const diskhopper::DirNode& node, int depth, int max_depth) {
 std::string json_escape(const std::string& input) {
     std::string out;
     out.reserve(input.size());
-    for (char c : input) {
+    for (unsigned char c : input) {
         switch (c) {
             case '"':
                 out += "\\\"";
@@ -210,14 +304,29 @@ std::string json_escape(const std::string& input) {
             case '\\':
                 out += "\\\\";
                 break;
+            case '\b':
+                out += "\\b";
+                break;
+            case '\f':
+                out += "\\f";
+                break;
             case '\n':
                 out += "\\n";
+                break;
+            case '\r':
+                out += "\\r";
                 break;
             case '\t':
                 out += "\\t";
                 break;
             default:
-                out += c;
+                if (c < 0x20) {
+                    char buf[7];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", static_cast<unsigned>(c));
+                    out += buf;
+                } else {
+                    out += static_cast<char>(c);
+                }
                 break;
         }
     }
@@ -718,7 +827,7 @@ bool run_clean_command(const ParsedArgs& args) {
     } else if (!args.opts.quiet) {
         print_clean_session(result, options.audit_path);
     }
-    return true;
+    return result.failed == 0;
 }
 
 
@@ -807,6 +916,461 @@ void print_clean_session_json(const diskhopper::CleanupSessionResult& result) {
     std::printf("]}");
 }
 
+std::string json_string_array(const std::vector<std::string>& items) {
+    std::string out = "[";
+    for (size_t i = 0; i < items.size(); ++i) {
+        if (i > 0) out += ",";
+        out += "\"" + json_escape(items[i]) + "\"";
+    }
+    out += "]";
+    return out;
+}
+
+std::string json_command_matrix(
+    const std::vector<std::vector<std::string>>& commands) {
+    std::string out = "[";
+    for (size_t i = 0; i < commands.size(); ++i) {
+        if (i > 0) out += ",";
+        out += json_string_array(commands[i]);
+    }
+    out += "]";
+    return out;
+}
+
+std::string human_interval(uint64_t seconds) {
+    std::string suffix;
+    if (seconds > 0 && seconds % 86400 == 0) {
+        suffix = " (" + std::to_string(seconds / 86400) + "d)";
+    } else if (seconds > 0 && seconds % 3600 == 0) {
+        suffix = " (" + std::to_string(seconds / 3600) + "h)";
+    } else if (seconds > 0 && seconds % 60 == 0) {
+        suffix = " (" + std::to_string(seconds / 60) + "m)";
+    }
+    return std::to_string(seconds) + "s" + suffix;
+}
+
+std::string join_plain(const std::vector<std::string>& parts) {
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i > 0) out += " ";
+        out += parts[i];
+    }
+    return out;
+}
+
+bool vector_has(const std::vector<std::string>& values, const std::string& needle) {
+    return std::find(values.begin(), values.end(), needle) != values.end();
+}
+
+std::string read_text_file(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return {};
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+int schedule_invalid(const Options& opts, const std::string& message) {
+    if (opts.json) {
+        std::printf("{\"error\":true,\"code\":\"invalid_argument\",\"message\":\"%s\"}\n",
+                    json_escape(message).c_str());
+    } else {
+        std::fprintf(stderr, "error: %s\n", message.c_str());
+    }
+    return 2;
+}
+
+int schedule_runtime_error(const Options& opts, const std::string& action,
+                           const std::string& code, const std::string& message) {
+    if (opts.json) {
+        std::printf("{\"action\":\"%s\",\"applied\":false,\"error\":true,\"code\":\"%s\","
+                    "\"message\":\"%s\"}\n",
+                    json_escape(action).c_str(), json_escape(code).c_str(),
+                    json_escape(message).c_str());
+    } else {
+        std::fprintf(stderr, "error: %s\n", message.c_str());
+    }
+    return 1;
+}
+
+void print_schedule_plan_human(const diskhopper::ScheduleSpec& spec,
+                               const diskhopper::SchedulePaths& paths,
+                               const diskhopper::ScheduleActionResult& plan) {
+    std::printf("Scheduled cleanup: %s\n", spec.label.c_str());
+    std::printf("  Plist:        %s\n", plan.plist_path.string().c_str());
+    std::printf("  Target:       %s\n", spec.target.string().c_str());
+    std::printf("  Interval:     every %s\n", human_interval(spec.interval_seconds).c_str());
+    std::printf("  Run at load:  %s\n", spec.run_at_load ? "yes" : "no");
+    std::printf("  Categories:   %s%s\n",
+                spec.clean_review ? "REVIEW" : "",
+                spec.clean_safe ? (spec.clean_review ? " + SAFE" : "SAFE") : "");
+    std::printf("  Max items:    %d per run\n", spec.top_n);
+    std::printf("  Mode:         %s\n",
+                spec.force ? "SAFE permanent delete (Time Machine gated); REVIEW -> Trash"
+                           : "Move to Trash only (recoverable from Finder)");
+    std::printf("  Audit log:    %s\n", spec.audit_path.string().c_str());
+    std::printf("  Stdout log:   %s\n", spec.stdout_path.string().c_str());
+    std::printf("  Stderr log:   %s\n", spec.stderr_path.string().c_str());
+    std::printf("  Command:      %s\n",
+                join_plain(diskhopper::schedule_program_arguments(spec)).c_str());
+    std::printf("  LaunchAgents domain: gui/%u\n", paths.uid);
+}
+
+int run_schedule_command(const ParsedArgs& args, const char* argv0) {
+    namespace fs = std::filesystem;
+    const Options& opts = args.opts;
+    const std::string& sub = opts.schedule_sub;
+    if (sub != "install" && sub != "uninstall" && sub != "status") {
+        return schedule_invalid(opts, "schedule requires a subcommand: install, uninstall, or status");
+    }
+
+    const fs::path home = diskhopper::home_directory();
+    diskhopper::SchedulePaths paths = diskhopper::default_schedule_paths();
+    if (!opts.agents_dir.empty()) {
+        fs::path dir = diskhopper::expand_home(opts.agents_dir, home);
+        std::error_code ec;
+        paths.agents_dir = fs::absolute(dir, ec);
+        if (ec) paths.agents_dir = dir;
+    }
+
+    const std::string& label = opts.label;
+    if (!diskhopper::valid_schedule_label(label)) {
+        return schedule_invalid(opts, "invalid --label '" + label +
+            "' (letters, digits, '.', '-'; must start with alphanumeric, no '..')");
+    }
+
+    const std::string service_target = "gui/" + std::to_string(paths.uid) + "/" + label;
+    const fs::path plist_path = diskhopper::schedule_plist_path(paths, label);
+    const bool want_apply = opts.yes && !opts.dry_run;
+
+#if defined(__APPLE__) || defined(__linux__)
+    if (want_apply && ::geteuid() == 0) {
+        return schedule_runtime_error(opts, sub, "root_not_allowed",
+            "refusing to manage a per-user LaunchAgent as root; run as your normal user without sudo");
+    }
+#endif
+
+    if (sub == "status") {
+        const diskhopper::LaunchdStatus st = diskhopper::query_schedule(label, paths);
+        diskhopper::ParsedSchedulePlist parsed;
+        if (st.plist_exists) {
+            parsed = diskhopper::parse_schedule_plist(read_text_file(plist_path));
+        }
+
+        std::vector<std::string> warnings;
+        if (st.plist_exists && !st.loaded) {
+            warnings.push_back("plist exists but job is not loaded in launchd "
+                               "(run 'diskhopper schedule install --yes' to reload)");
+        }
+        if (!parsed.program_arguments.empty()) {
+            if (vector_has(parsed.program_arguments, "--force")) {
+                warnings.push_back("--force is enabled: SAFE items may be permanently "
+                                   "deleted (Time Machine gate still applies at run time)");
+            }
+            const std::string& binary = parsed.program_arguments.front();
+            std::error_code ec;
+            if (!binary.empty() && !fs::exists(binary, ec)) {
+                warnings.push_back("scheduled binary is missing: " + binary);
+            }
+            const std::string& last = parsed.program_arguments.back();
+            ec.clear();
+            if (!last.empty() && last[0] != '-' && !fs::exists(last, ec)) {
+                warnings.push_back("target directory no longer exists: " + last);
+            }
+        }
+
+        if (opts.json) {
+            std::string last_exit = "null";
+            if (st.has_last_exit_code) last_exit = std::to_string(st.last_exit_code);
+            std::printf("{\"action\":\"status\",\"label\":\"%s\",\"plist_path\":\"%s\","
+                        "\"plist_exists\":%s,\"loaded\":%s,\"running\":%s,\"pid\":%lld,"
+                        "\"last_exit_code\":%s,\"interval_seconds\":%llu,\"run_at_load\":%s,"
+                        "\"program_arguments\":%s,\"stdout_log\":\"%s\",\"stderr_log\":\"%s\","
+                        "\"warnings\":%s}\n",
+                        json_escape(label).c_str(),
+                        json_escape(plist_path.string()).c_str(),
+                        st.plist_exists ? "true" : "false",
+                        st.loaded ? "true" : "false",
+                        st.running ? "true" : "false",
+                        static_cast<long long>(st.pid),
+                        last_exit.c_str(),
+                        static_cast<unsigned long long>(parsed.interval_seconds),
+                        parsed.run_at_load ? "true" : "false",
+                        json_string_array(parsed.program_arguments).c_str(),
+                        json_escape(parsed.stdout_path).c_str(),
+                        json_escape(parsed.stderr_path).c_str(),
+                        json_string_array(warnings).c_str());
+            return 0;
+        }
+
+        if (!opts.quiet) {
+            std::printf("Schedule status: %s\n", label.c_str());
+            std::printf("  Plist:        %s (%s)\n", plist_path.string().c_str(),
+                        st.plist_exists ? "present" : "missing");
+            if (st.loaded) {
+                std::printf("  launchd:      loaded (%s", st.running ? "running" : "not running");
+                if (st.running && st.pid > 0) {
+                    std::printf(", pid %lld", static_cast<long long>(st.pid));
+                }
+                std::printf(")\n");
+            } else {
+                std::printf("  launchd:      not loaded\n");
+            }
+            if (st.has_last_exit_code) {
+                std::printf("  Last exit:    %d\n", st.last_exit_code);
+            }
+            if (parsed.valid) {
+                if (parsed.interval_seconds > 0) {
+                    std::printf("  Interval:     every %s\n",
+                                human_interval(parsed.interval_seconds).c_str());
+                }
+                std::printf("  Run at load:  %s\n", parsed.run_at_load ? "yes" : "no");
+                std::printf("  Command:      %s\n",
+                            join_plain(parsed.program_arguments).c_str());
+                if (!parsed.stdout_path.empty()) {
+                    std::printf("  Stdout log:   %s\n", parsed.stdout_path.c_str());
+                }
+                if (!parsed.stderr_path.empty()) {
+                    std::printf("  Stderr log:   %s\n", parsed.stderr_path.c_str());
+                }
+            }
+            if (!st.plist_exists && !st.loaded) {
+                std::printf("  Not installed. Preview with: diskhopper schedule install --dry-run\n");
+            }
+            for (const auto& w : warnings) {
+                std::printf("  WARNING:      %s\n", w.c_str());
+            }
+        }
+        return 0;
+    }
+
+    if (sub == "uninstall") {
+        const diskhopper::ScheduleActionResult res =
+            diskhopper::uninstall_schedule(label, paths, want_apply);
+
+        if (!want_apply) {
+            const bool refused = !opts.dry_run;
+            const char* msg = "confirmation required; rerun with --yes to uninstall the schedule";
+            if (opts.json) {
+                std::printf("{\"action\":\"uninstall\",\"applied\":false,\"dry_run\":true,"
+                            "\"label\":\"%s\",\"plist_path\":\"%s\",\"steps\":%s",
+                            json_escape(label).c_str(),
+                            json_escape(res.plist_path.string()).c_str(),
+                            json_string_array(res.steps).c_str());
+                if (refused) {
+                    std::printf(",\"error\":true,\"code\":\"confirmation_required\","
+                                "\"message\":\"%s\"", json_escape(msg).c_str());
+                }
+                std::printf("}\n");
+            } else if (!opts.quiet) {
+                for (const auto& step : res.steps) std::printf("  %s\n", step.c_str());
+                if (refused) {
+                    std::printf("\nNo changes made. Add --yes to unload and remove the schedule.\n");
+                } else {
+                    std::printf("\nNo changes made (dry run).\n");
+                }
+            } else if (refused) {
+                std::fprintf(stderr, "error: %s\n", msg);
+            }
+            return refused ? 1 : 0;
+        }
+
+        if (opts.json) {
+            std::printf("{\"action\":\"uninstall\",\"applied\":%s,\"ok\":%s,"
+                        "\"label\":\"%s\",\"plist_path\":\"%s\",\"changed\":%s,"
+                        "\"plist_removed\":%s,\"was_loaded\":%s,\"steps\":%s,\"commands\":%s",
+                        res.applied ? "true" : "false", res.ok ? "true" : "false",
+                        json_escape(label).c_str(),
+                        json_escape(res.plist_path.string()).c_str(),
+                        res.changed ? "true" : "false",
+                        res.plist_removed ? "true" : "false",
+                        res.was_loaded ? "true" : "false",
+                        json_string_array(res.steps).c_str(),
+                        json_command_matrix(res.commands).c_str());
+            if (!res.ok) {
+                std::printf(",\"error\":true,\"message\":\"%s\"",
+                            json_escape(res.error).c_str());
+            }
+            std::printf("}\n");
+        } else if (res.ok) {
+            if (!opts.quiet) {
+                if (!res.changed) {
+                    std::printf("Schedule '%s' is not installed; nothing to remove.\n",
+                                label.c_str());
+                } else {
+                    std::printf("Uninstalled schedule '%s' (unloaded: %s, plist removed: %s).\n",
+                                label.c_str(),
+                                res.was_loaded ? "yes" : "no",
+                                res.plist_removed ? "yes" : "no");
+                }
+                std::printf("  Log and audit files were kept in place.\n");
+            }
+        } else {
+            std::fprintf(stderr, "error: %s\n", res.error.c_str());
+        }
+        return res.ok ? 0 : 1;
+    }
+
+    // sub == "install"
+    diskhopper::ScheduleSpec spec;
+    spec.label = label;
+    spec.interval_seconds = opts.interval_seconds;
+    spec.top_n = opts.top_n;
+    spec.clean_safe = opts.clean_safe;
+    spec.clean_review = opts.clean_review || !opts.clean_safe;
+    spec.force = opts.force;
+    spec.run_at_load = opts.run_at_load;
+
+    {
+        std::error_code ec;
+        fs::path prog = opts.binary_path.empty()
+                            ? fs::path(diskhopper::current_executable_path(argv0))
+                            : diskhopper::expand_home(opts.binary_path, home);
+        prog = fs::absolute(prog, ec);
+        fs::path canon_prog = fs::weakly_canonical(prog, ec);
+        spec.program = ec ? prog : canon_prog;
+
+        fs::path target = opts.root_given
+                              ? diskhopper::expand_home(opts.root, home)
+                              : home;
+        fs::path abs_target = fs::absolute(target, ec);
+        fs::path canon_target = fs::weakly_canonical(abs_target, ec);
+        spec.target = ec ? abs_target : canon_target;
+    }
+
+    spec.audit_path = opts.audit_path.empty()
+                          ? home / ".diskhopper" / "audit.log"
+                          : fs::absolute(diskhopper::expand_home(opts.audit_path, home));
+    const std::string log_base =
+        (label == diskhopper::kDefaultScheduleLabel) ? "diskhopper-auto" : label;
+    spec.stdout_path = home / "Library" / "Logs" / (log_base + ".log");
+    spec.stderr_path = home / "Library" / "Logs" / (log_base + ".err");
+
+    std::string spec_error;
+    if (!diskhopper::validate_schedule_spec(spec, spec_error)) {
+        return schedule_invalid(opts, spec_error);
+    }
+
+    std::error_code exists_ec;
+    if (!fs::is_regular_file(spec.program, exists_ec) ||
+        ::access(spec.program.c_str(), X_OK) != 0) {
+        return schedule_runtime_error(opts, "install", "binary_not_found",
+            "diskhopper binary is missing or not executable at " + spec.program.string() +
+            " (use --binary to point at a stable installed binary)");
+    }
+    exists_ec.clear();
+    if (!fs::is_directory(spec.target, exists_ec)) {
+        return schedule_runtime_error(opts, "install", "target_not_found",
+            "target directory does not exist: " + spec.target.string());
+    }
+
+    const diskhopper::ScheduleActionResult plan =
+        diskhopper::install_schedule(spec, paths, false);
+
+    const bool tm_blocked = spec.force && !opts.dry_run &&
+                            !diskhopper::time_machine_available();
+    const char* tm_msg =
+        "Time Machine has no backup destination; refusing to schedule permanent deletion";
+    const bool needs_confirm = !want_apply && !opts.dry_run;
+    const char* confirm_msg =
+        "confirmation required; rerun with --yes to install (or --dry-run to preview and exit 0)";
+
+    if (!want_apply) {
+        if (opts.json) {
+            std::printf("{\"action\":\"install\",\"applied\":false,\"dry_run\":true,"
+                        "\"label\":\"%s\",\"plist_path\":\"%s\","
+                        "\"interval_seconds\":%u,\"top\":%d,\"review\":%s,\"safe\":%s,"
+                        "\"force\":%s,\"run_at_load\":%s,\"target\":\"%s\",\"audit\":\"%s\","
+                        "\"stdout_log\":\"%s\",\"stderr_log\":\"%s\","
+                        "\"program_arguments\":%s,\"steps\":%s,\"plist_xml\":\"%s\"",
+                        json_escape(label).c_str(),
+                        json_escape(plan.plist_path.string()).c_str(),
+                        spec.interval_seconds, spec.top_n,
+                        spec.clean_review ? "true" : "false",
+                        spec.clean_safe ? "true" : "false",
+                        spec.force ? "true" : "false",
+                        spec.run_at_load ? "true" : "false",
+                        json_escape(spec.target.string()).c_str(),
+                        json_escape(spec.audit_path.string()).c_str(),
+                        json_escape(spec.stdout_path.string()).c_str(),
+                        json_escape(spec.stderr_path.string()).c_str(),
+                        json_string_array(diskhopper::schedule_program_arguments(spec)).c_str(),
+                        json_string_array(plan.steps).c_str(),
+                        json_escape(plan.plist_text).c_str());
+            if (tm_blocked) {
+                std::printf(",\"error\":true,\"code\":\"time_machine_required\",\"message\":\"%s\"",
+                            json_escape(tm_msg).c_str());
+            } else if (needs_confirm) {
+                std::printf(",\"error\":true,\"code\":\"confirmation_required\",\"message\":\"%s\"",
+                            json_escape(confirm_msg).c_str());
+            }
+            std::printf("}\n");
+        } else if (!opts.quiet) {
+            print_schedule_plan_human(spec, paths, plan);
+            if (tm_blocked) {
+                std::printf("\nRefusing permanent deletion: Time Machine has no backup destination.\n");
+            } else if (needs_confirm) {
+                std::printf("\nPreview only: no files were written and nothing was loaded.\n");
+                std::printf("Rerun with --yes to install, or --dry-run to exit with code 0.\n");
+            } else {
+                std::printf("\nDry run: no files were written and nothing was loaded.\n");
+            }
+            if (!spec.force) {
+                std::printf("Safety: scheduled run only moves items to Trash (recoverable).\n");
+            }
+        } else {
+            if (tm_blocked) std::fprintf(stderr, "error: %s\n", tm_msg);
+            else if (needs_confirm) std::fprintf(stderr, "error: %s\n", confirm_msg);
+        }
+        return (tm_blocked || needs_confirm) ? 1 : 0;
+    }
+
+    if (tm_blocked) {
+        return schedule_runtime_error(opts, "install", "time_machine_required", tm_msg);
+    }
+
+    const diskhopper::ScheduleActionResult res =
+        diskhopper::install_schedule(spec, paths, true);
+    if (opts.json) {
+        std::printf("{\"action\":\"install\",\"applied\":%s,\"ok\":%s,\"label\":\"%s\","
+                    "\"plist_path\":\"%s\",\"plist_written\":%s,\"was_loaded\":%s,"
+                    "\"interval_seconds\":%u,\"program_arguments\":%s,\"steps\":%s,"
+                    "\"commands\":%s",
+                    res.applied ? "true" : "false", res.ok ? "true" : "false",
+                    json_escape(label).c_str(),
+                    json_escape(res.plist_path.string()).c_str(),
+                    res.plist_written ? "true" : "false",
+                    res.was_loaded ? "true" : "false",
+                    spec.interval_seconds,
+                    json_string_array(diskhopper::schedule_program_arguments(spec)).c_str(),
+                    json_string_array(res.steps).c_str(),
+                    json_command_matrix(res.commands).c_str());
+        if (!res.ok) {
+            std::printf(",\"error\":true,\"message\":\"%s\"",
+                        json_escape(res.error).c_str());
+        }
+        std::printf("}\n");
+    } else if (res.ok) {
+        if (!opts.quiet) {
+            std::printf("Installed scheduled cleanup '%s' and loaded it into launchd.\n",
+                        label.c_str());
+            std::printf("  Plist:     %s\n", res.plist_path.string().c_str());
+            std::printf("  Interval:  every %s\n", human_interval(spec.interval_seconds).c_str());
+            std::printf("  Audit log: %s\n", spec.audit_path.string().c_str());
+            std::printf("It was NOT run immediately.\n");
+            std::printf("  Run now:   launchctl kickstart -k %s\n", service_target.c_str());
+            std::printf("  Status:    diskhopper schedule status");
+            if (label != diskhopper::kDefaultScheduleLabel) {
+                std::printf(" --label %s", label.c_str());
+            }
+            std::printf("\n");
+        }
+    } else {
+        std::fprintf(stderr, "error: %s\n", res.error.c_str());
+    }
+    return res.ok ? 0 : 1;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -821,7 +1385,7 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (args.command != "scan" && args.command != "report" && args.command != "explain" &&
-        args.command != "clean") {
+        args.command != "clean" && args.command != "schedule") {
         if (args.command.empty()) {
             std::fprintf(stderr, "error: no command given\n\n");
         } else {
@@ -829,6 +1393,10 @@ int main(int argc, char** argv) {
         }
         usage();
         return 1;
+    }
+
+    if (args.command == "schedule") {
+        return run_schedule_command(args, argv[0]);
     }
 
     std::error_code ec;

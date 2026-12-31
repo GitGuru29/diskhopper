@@ -3,10 +3,15 @@
 #include <filesystem>
 #include <fstream>
 #include <functional>
+#include <sstream>
 #include <string>
+#include <vector>
+
+#include <unistd.h>
 
 #include "diskhopper/classifier/Classifier.hpp"
 #include "diskhopper/cleaner/Cleaner.hpp"
+#include "diskhopper/platform/Schedule.hpp"
 #include "diskhopper/rules/CleanupRule.hpp"
 #include "diskhopper/scanner/Scanner.hpp"
 
@@ -373,11 +378,340 @@ void test_scan_cancel() {
 
 }
 
+struct FakeLaunchd {
+    bool loaded = false;
+    bool running = false;
+    int last_exit_code = 0;
+    bool has_last_exit = false;
+    bool fail_bootstrap = false;
+    std::vector<std::vector<std::string>> calls;
+
+    dh::CommandResult run(const std::vector<std::string>& args) {
+        calls.push_back(args);
+        dh::CommandResult r;
+        r.exit_code = 0;
+        if (args.size() < 2) {
+            r.exit_code = 64;
+            r.output = "usage: launchctl <subcommand>";
+            return r;
+        }
+        const std::string& sub = args[1];
+        if (sub == "print") {
+            if (loaded) {
+                std::ostringstream ss;
+                ss << "gui/501/test.label = {\n"
+                   << "\tstate = " << (running ? "running" : "not running") << "\n";
+                if (running) ss << "\tpid = 4242\n";
+                if (has_last_exit) ss << "\tlast exit code = " << last_exit_code << "\n";
+                ss << "}\n";
+                r.output = ss.str();
+            } else {
+                r.exit_code = 113;
+                r.output = "Could not find service \"test.label\" in domain for user gui: 501\n";
+            }
+        } else if (sub == "bootout" || sub == "unload") {
+            loaded = false;
+            running = false;
+        } else if (sub == "bootstrap" || sub == "load") {
+            if (fail_bootstrap) {
+                r.exit_code = 5;
+                r.output = "Bootstrap failed: 5: Input/output error";
+                loaded = false;
+            } else {
+                loaded = true;
+            }
+        }
+        return r;
+    }
+
+    int count_subcommand(const std::string& sub) const {
+        int n = 0;
+        for (const auto& c : calls) {
+            if (c.size() > 1 && c[1] == sub) ++n;
+        }
+        return n;
+    }
+
+    int first_index(const std::string& sub) const {
+        for (size_t i = 0; i < calls.size(); ++i) {
+            if (calls[i].size() > 1 && calls[i][1] == sub) return static_cast<int>(i);
+        }
+        return -1;
+    }
+
+    int last_index(const std::string& sub) const {
+        for (int i = static_cast<int>(calls.size()) - 1; i >= 0; --i) {
+            if (calls[static_cast<size_t>(i)].size() > 1 &&
+                calls[static_cast<size_t>(i)][1] == sub) {
+                return i;
+            }
+        }
+        return -1;
+    }
+};
+
+bool vec_contains(const std::vector<std::string>& v, const std::string& needle) {
+    for (const auto& s : v) if (s == needle) return true;
+    return false;
+}
+
+std::string slurp(const fs::path& p) {
+    std::ifstream in(p, std::ios::binary);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+void test_schedule() {
+    // Label validation
+    check(dh::valid_schedule_label("com.diskhopper.auto"), "schedule: default label valid");
+    check(dh::valid_schedule_label("local-1_test") == false,
+          "schedule: underscore in label rejected by label policy");
+    check(!dh::valid_schedule_label("") && !dh::valid_schedule_label(".hidden") &&
+              !dh::valid_schedule_label("a..b") && !dh::valid_schedule_label("../evil") &&
+              !dh::valid_schedule_label("foo/bar") &&
+              !dh::valid_schedule_label("a; touch /tmp/pwn"),
+          "schedule: traversal, shell metacharacters, and bad labels rejected");
+
+    // Interval parsing
+    uint32_t interval = 0;
+    check(dh::parse_interval_seconds("86400", interval) && interval == 86400,
+          "schedule: plain seconds interval");
+    check(dh::parse_interval_seconds("30m", interval) && interval == 1800,
+          "schedule: minutes suffix");
+    check(dh::parse_interval_seconds("12h", interval) && interval == 43200,
+          "schedule: hours suffix");
+    check(dh::parse_interval_seconds("2d", interval) && interval == 172800,
+          "schedule: days suffix");
+    check(dh::parse_interval_seconds("45S", interval) && interval == 45,
+          "schedule: case-insensitive seconds suffix");
+    check(!dh::parse_interval_seconds("", interval) &&
+              !dh::parse_interval_seconds("0", interval) &&
+              !dh::parse_interval_seconds("-60", interval) &&
+              !dh::parse_interval_seconds("+60", interval) &&
+              !dh::parse_interval_seconds("1.5h", interval) &&
+              !dh::parse_interval_seconds("10x", interval) &&
+              !dh::parse_interval_seconds("3600 ", interval) &&
+              !dh::parse_interval_seconds("999999999999999h", interval),
+          "schedule: invalid/overflowing intervals rejected");
+
+    // XML escaping + plist round trip
+    dh::ScheduleSpec spec;
+    spec.label = "com.diskhopper.test";
+    spec.program = "/tmp/disk hopper & co/bin/diskhopper";
+    spec.target = "/Users/test/Cache & <Data> \"special\"  ";
+    spec.interval_seconds = 3600;
+    spec.top_n = 25;
+    spec.clean_review = true;
+    spec.clean_safe = true;
+    spec.force = false;
+    spec.run_at_load = true;
+    spec.audit_path = "/Users/test/.diskhopper/audit & log.txt";
+    spec.stdout_path = "/Users/test/Library/Logs/dh out.log";
+    spec.stderr_path = "/Users/test/Library/Logs/dh err.log";
+
+    const auto prog_args = dh::schedule_program_arguments(spec);
+    check(!vec_contains(prog_args, "--force") && vec_contains(prog_args, "--review") &&
+              vec_contains(prog_args, "--safe") && vec_contains(prog_args, "--yes") &&
+              vec_contains(prog_args, "--audit") && prog_args.back() == spec.target.string(),
+          "schedule: program arguments include clean flags, audit, and no --force by default");
+
+    spec.force = true;
+    check(vec_contains(dh::schedule_program_arguments(spec), "--force"),
+          "schedule: --force included in arguments only when requested");
+    spec.force = false;
+
+    const std::string xml = dh::render_schedule_plist(spec);
+    check(xml.find("Cache &amp; &lt;Data&gt;") != std::string::npos &&
+              xml.find("<Data>") == std::string::npos,
+          "schedule: rendered plist XML-escapes special characters");
+    check(dh::xml_unescape("&amp;lt;") == "&lt;",
+          "schedule: xml_unescape is single-pass (no double decoding)");
+
+    dh::ParsedSchedulePlist parsed = dh::parse_schedule_plist(xml);
+    check(parsed.valid && parsed.label == spec.label &&
+              parsed.interval_seconds == 3600 && parsed.run_at_load &&
+              parsed.program_arguments == prog_args &&
+              parsed.stdout_path == spec.stdout_path.string() &&
+              parsed.stderr_path == spec.stderr_path.string(),
+          "schedule: plist round-trips exact arguments, label, interval, and logs");
+    check(!dh::parse_schedule_plist("<plist><dict>").valid &&
+              !dh::parse_schedule_plist("not xml").valid,
+          "schedule: malformed XML rejected by parser");
+
+    // Spec validation
+    std::string verr;
+    dh::ScheduleSpec bad = spec;
+    bad.program = "relative/diskhopper";
+    check(!dh::validate_schedule_spec(bad, verr), "schedule: relative binary rejected");
+    bad = spec;
+    bad.target = "relative-target";
+    check(!dh::validate_schedule_spec(bad, verr), "schedule: relative target rejected");
+    bad = spec;
+    bad.interval_seconds = 60;
+    check(!dh::validate_schedule_spec(bad, verr), "schedule: sub-5-minute interval rejected");
+    bad = spec;
+    bad.force = true;
+    bad.clean_safe = false;
+    check(!dh::validate_schedule_spec(bad, verr), "schedule: --force without --safe rejected");
+    bad = spec;
+    bad.clean_safe = false;
+    bad.clean_review = false;
+    check(!dh::validate_schedule_spec(bad, verr), "schedule: no categories selected rejected");
+    bad = spec;
+    bad.top_n = 0;
+    check(!dh::validate_schedule_spec(bad, verr), "schedule: non-positive top rejected");
+
+    // Sandbox paths under temp dir only
+    fs::path sandbox = fs::temp_directory_path() /
+                       ("diskhopper_schedule_tests_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(sandbox, ec);
+    fs::create_directories(sandbox, ec);
+
+    dh::SchedulePaths paths;
+    paths.home = sandbox / "home";
+    paths.agents_dir = sandbox / "LaunchAgents";
+    paths.uid = 501;
+
+    dh::ScheduleSpec clean_spec = spec;
+    clean_spec.program = sandbox / "bin" / "diskhopper";
+    clean_spec.target = sandbox / "target";
+    clean_spec.audit_path = sandbox / "audit.log";
+    clean_spec.stdout_path = sandbox / "logs" / "out.log";
+    clean_spec.stderr_path = sandbox / "logs" / "err.log";
+
+    // Dry-run makes zero writes and runs zero external commands
+    FakeLaunchd fake;
+    dh::CommandRunner runner = [&](const std::vector<std::string>& a) {
+        return fake.run(a);
+    };
+    const dh::ScheduleActionResult dry =
+        dh::install_schedule(clean_spec, paths, false, runner);
+    check(dry.ok && !dry.applied && !dry.changed && !dry.plist_text.empty(),
+          "schedule: install dry-run reports a valid plan");
+    check(!fs::exists(paths.agents_dir) && fake.calls.empty(),
+          "schedule: install dry-run touches neither filesystem nor launchctl");
+
+    // Real install with fake launchd
+    const dh::ScheduleActionResult inst =
+        dh::install_schedule(clean_spec, paths, true, runner);
+    const fs::path plist_file = paths.agents_dir / (clean_spec.label + ".plist");
+    check(inst.ok && inst.applied && inst.plist_written && fs::exists(plist_file),
+          "schedule: apply writes plist and bootstraps service");
+    check(fake.loaded && fake.count_subcommand("bootstrap") == 1 &&
+              fake.count_subcommand("enable") == 1 &&
+              fake.count_subcommand("kickstart") == 0,
+          "schedule: apply loads and enables job but never kickstarts a clean immediately");
+
+    fs::perms perms = fs::status(plist_file).permissions();
+    check((perms & fs::perms::owner_write) != fs::perms::none &&
+              (perms & fs::perms::group_write) == fs::perms::none &&
+              (perms & fs::perms::others_write) == fs::perms::none,
+          "schedule: plist permissions are owner-writable only (launchd requirement)");
+
+    // Reload when already loaded must bootout before bootstrap
+    const size_t calls_before_reinstall = fake.calls.size();
+    fake.calls.clear();
+    const dh::ScheduleActionResult reinst =
+        dh::install_schedule(clean_spec, paths, true, runner);
+    const int bootout_idx = fake.first_index("bootout");
+    const int boot_idx = fake.last_index("bootstrap");
+    check(reinst.ok && reinst.was_loaded && bootout_idx >= 0 && boot_idx > bootout_idx &&
+              fake.calls.size() >= 2,
+          "schedule: reinstall boots out previous instance before bootstrapping new one");
+    (void)calls_before_reinstall;
+
+    // query_schedule parses launchctl print fields
+    fake.running = true;
+    fake.has_last_exit = true;
+    fake.last_exit_code = 0;
+    const dh::LaunchdStatus st = dh::query_schedule(clean_spec.label, paths, runner);
+    check(st.plist_exists && st.loaded && st.running && st.pid == 4242 &&
+              st.has_last_exit_code && st.last_exit_code == 0,
+          "schedule: query_schedule parses loaded/running/pid/last exit code");
+
+    // Uninstall dry-run is side-effect free, apply removes file and unloads
+    const size_t calls_before_uninstall_dry = fake.calls.size();
+    const dh::ScheduleActionResult uninst_dry =
+        dh::uninstall_schedule(clean_spec.label, paths, false, runner);
+    check(uninst_dry.ok && !uninst_dry.applied && fs::exists(plist_file) &&
+              fake.calls.size() == calls_before_uninstall_dry,
+          "schedule: uninstall dry-run neither unloads nor deletes plist");
+
+    const dh::ScheduleActionResult uninst =
+        dh::uninstall_schedule(clean_spec.label, paths, true, runner);
+    check(uninst.ok && uninst.applied && uninst.changed && uninst.plist_removed &&
+              uninst.was_loaded && !fs::exists(plist_file) && !fake.loaded,
+          "schedule: uninstall apply unloads job and removes plist");
+
+    const dh::ScheduleActionResult uninst_again =
+        dh::uninstall_schedule(clean_spec.label, paths, true, runner);
+    check(uninst_again.ok && !uninst_again.changed && !uninst_again.plist_removed,
+          "schedule: repeated uninstall is idempotent");
+
+    // Bootstrap failure rolls back cleanly
+    FakeLaunchd failing;
+    failing.fail_bootstrap = true;
+    dh::CommandRunner fail_runner = [&](const std::vector<std::string>& a) {
+        return failing.run(a);
+    };
+    const dh::ScheduleActionResult failed_fresh =
+        dh::install_schedule(clean_spec, paths, true, fail_runner);
+    check(!failed_fresh.ok && !fs::exists(plist_file) &&
+              failed_fresh.error.find("bootstrap failed") != std::string::npos,
+          "schedule: failed bootstrap on fresh install removes unbootstrapped plist and errors");
+
+    fs::create_directories(paths.agents_dir, ec);
+    const std::string old_content = "OLD PLIST CONTENT";
+    {
+        std::ofstream out(plist_file, std::ios::binary | std::ios::trunc);
+        out << old_content;
+    }
+    failing.calls.clear();
+    const dh::ScheduleActionResult failed_overwrite =
+        dh::install_schedule(clean_spec, paths, true, fail_runner);
+    check(!failed_overwrite.ok && slurp(plist_file) == old_content && !failing.loaded,
+          "schedule: failed overwrite restores previous plist and leaves service unloaded");
+
+    // Invalid label never reaches outside agents_dir even if caller bypasses CLI
+    const dh::ScheduleActionResult bad_label =
+        dh::install_schedule([&]() {
+            dh::ScheduleSpec s = clean_spec;
+            s.label = "../../escape";
+            return s;
+        }(), paths, true, runner);
+    check(!bad_label.ok && !fs::exists(sandbox / "escape.plist"),
+          "schedule: path-traversal label rejected at library boundary");
+
+    // run_process executes directly without a shell
+    const fs::path sentinel = sandbox / "should_not_exist_sentinel";
+    const std::string literal = "$(touch " + sentinel.string() + ") & echo";
+    dh::CommandResult echo_res = dh::run_process({"/bin/echo", literal});
+    check(echo_res.exit_code == 0 && echo_res.output.find(literal) != std::string::npos &&
+              !fs::exists(sentinel),
+          "schedule: run_process passes shell metacharacters literally (no shell)");
+
+    dh::CommandResult streams_res =
+        dh::run_process({"/bin/sh", "-c", "printf out; printf err >&2; exit 7"});
+    check(streams_res.exit_code == 7 && streams_res.output.find("out") != std::string::npos &&
+              streams_res.output.find("err") != std::string::npos,
+          "schedule: run_process captures combined stdout/stderr and exit status");
+
+    dh::CommandResult missing_res =
+        dh::run_process({"/nonexistent/diskhopper-missing-binary-xyz"});
+    check(missing_res.exit_code == -1 && !missing_res.output.empty(),
+          "schedule: run_process handles missing executable gracefully");
+
+    fs::remove_all(sandbox, ec);
+}
+
 int main() {
     test_scan();
     test_classification();
     test_cleaner();
     test_scan_cancel();
+    test_schedule();
     std::printf("core_tests: %d checks, %d failures\n", checks, failures);
     return failures == 0 ? 0 : 1;
 }

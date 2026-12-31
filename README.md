@@ -13,6 +13,7 @@ scan      map every path and its real allocated size
 report    classify storage as SAFE / REVIEW / PROTECTED
 explain   why a path uses its space
 clean     remove caches; REVIEW -> Trash, SAFE -> permanent only behind gates
+schedule  manage a per-user launchd auto-clean agent (install/uninstall/status)
 ```
 
 ## Safety model
@@ -37,8 +38,14 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
 # or run test binaries directly:
-./build/tests/core_tests      # 61 checks (scanner, classifier, cleaner, cancel)
+./build/tests/core_tests      # 98 checks (scanner, classifier, cleaner, cancel, launchd schedule)
 ./build/tests/bridge_tests    # 16 checks (C bridge, dedupe, allowlist, cancel, gates)
+```
+
+Optional CLI install (so scheduled jobs point at a stable binary instead of `build/`):
+
+```sh
+cmake --install build --prefix ~/.local   # installs ~/.local/bin/diskhopper
 ```
 
 ## Usage (CLI)
@@ -50,36 +57,86 @@ diskhopper explain ~/Downloads       # what is this path really made of (human-r
 diskhopper clean --review --yes ~    # send REVIEW caches to the Trash
 diskhopper clean --review --dry-run --json ~  # preview a REVIEW plan as JSON
 diskhopper clean --safe --force --dry-run ~   # preview permanent deletes of SAFE items
+diskhopper schedule install --dry-run --interval 12h   # preview a launchd agent (writes nothing)
+diskhopper schedule install --yes --interval 12h       # install + load per-user LaunchAgent
+diskhopper schedule status --json                      # plist + live launchd state as JSON
+diskhopper schedule uninstall --yes                    # unload + remove the LaunchAgent
 ```
 
 ### Common flags
 
 | Flag | Commands | Meaning |
 | --- | --- | --- |
-| `--depth N` | `scan` | Max tree depth to print / include in JSON (default: 2) |
-| `--top N` | `report`, `explain`, `clean` | Top entries to list; for `clean`, also caps the plan at N items (default: 10) |
-| `--threads N` | all | Scanner worker threads (default: CPU count) |
-| `--json` | `scan`, `report`, `clean` | Emit machine-readable JSON |
-| `--quiet` / `-q` | all | Suppress human-readable stdout (errors still go to stderr) |
-| `--safe` / `--review` | `clean` | Select categories to clean (at least one required) |
-| `--dry-run` | `clean` | Print/emit the plan without touching files or requiring `--yes` |
-| `--yes` | `clean` | Actually execute the plan (required unless `--dry-run`) |
-| `--force` | `clean` | Permanently delete SAFE items instead of Trash (requires Time Machine destination) |
-| `--audit FILE` | `clean` | Append a per-path session audit log to `FILE` |
+| `--depth N` | `scan` | Max tree depth to print / include in JSON (default: 2, range 0–1000) |
+| `--top N` | `report`, `explain`, `clean`, `schedule install` | Top entries to list; for `clean`/scheduled runs, caps items per run (default: 10) |
+| `--threads N` | `scan`, `report`, `explain`, `clean` | Scanner worker threads (default: CPU count, range 0–1024) |
+| `--json` | `scan`, `report`, `clean`, `schedule` | Emit machine-readable JSON (`--json` wins over `--quiet`) |
+| `--quiet` / `-q` | all | Suppress human-readable stdout (errors/refusals still go to stderr) |
+| `--safe` / `--review` | `clean`, `schedule install` | Select categories (`clean` requires at least one; `schedule install` defaults to `--review` when neither is given) |
+| `--dry-run` | `clean`, `schedule install`, `schedule uninstall` | Print/emit the plan without touching files, loading launchd jobs, or requiring `--yes` (exits `0`) |
+| `--yes` | `clean`, `schedule install`, `schedule uninstall` | Actually execute the clean plan or apply the schedule change |
+| `--force` | `clean`, `schedule install` | Permanently delete SAFE items instead of Trash (requires `--safe` + Time Machine destination) |
+| `--audit FILE` | `clean`, `schedule install` | Append a per-path session audit log (`schedule install` defaults to `~/.diskhopper/audit.log`) |
+| `--interval T` | `schedule install` | Run interval in seconds or suffixed (`30m`, `12h`, `7d`); default `86400` (24h), minimum `300` (5m) |
+| `--label NAME` | `schedule` | LaunchAgent label (default `com.diskhopper.auto`; letters/digits/`.`/`-`, no `..`) |
+| `--binary FILE` | `schedule install` | Binary path written into the plist (default: current executable's canonical path) |
+| `--run-at-load` | `schedule install` | Also set `RunAtLoad` so the job runs when loaded at login (default: off) |
+| `--agents-dir DIR` | `schedule` | Override `~/Library/LaunchAgents` directory |
 
-### `clean` exit codes and JSON refusals
+### Exit codes and JSON refusals
 
-`clean` returns `0` only when the run succeeded (completed, dry-run, or nothing cleanable), and `1` when execution failed or a safety gate refused to run (`2` for command-line parsing errors). Refusals emit structured JSON when `--json` is set, e.g.:
+Shared exit codes for `clean` and `schedule`:
+
+- `0` — success: `clean` completed with 0 failed items, dry-run, or nothing cleanable; `schedule ... --dry-run` preview; `schedule install/uninstall --yes` applied; `schedule status` query succeeded (inspect `loaded` / `plist_exists`).
+- `1` — execution failed (including partial clean failures where `failed > 0`), `launchctl bootstrap` failed, or a safety gate refused to run.
+- `2` — invalid command-line arguments (unknown option/subcommand, non-numeric or out-of-range `--top`/`--depth`/`--threads`, invalid `--interval`, invalid `--label`, `--top 0` for schedule, `--force` without `--safe` on `schedule install`).
+
+Refusals emit structured JSON when `--json` is set, e.g. for `clean`:
 
 ```json
 {"error":true,"code":"confirmation_required","message":"confirmation required; rerun with --yes to execute","planned":3,"planned_bytes":123456}
 ```
 
-Refusal `code` values:
-- `confirmation_required` - missing `--yes`
-- `time_machine_required` - `--force` requested but Time Machine has no configured destination
+For `schedule install` / `schedule uninstall`, a refusal is a **single** JSON object with `"applied":false` plus `"error":true,"code":"...","message":"..."` (for `schedule install` without `--yes` it also includes the full preview fields and `plist_xml`).
 
-When nothing matches the plan, `--json` emits `{"planned":0,...,"note":"nothing_cleanable"}` with exit code `0`.
+Refusal / gate `code` values:
+- `confirmation_required` — missing `--yes` (exit `1`; use `--dry-run` for an exit-`0` preview)
+- `time_machine_required` — `--force` requested but Time Machine has no configured destination (checked at schedule-install time and again at every clean run)
+- `binary_not_found` — `schedule install` binary path is missing or not executable (exit `1`)
+- `target_not_found` — `schedule install` target directory does not exist (exit `1`)
+- `root_not_allowed` — `schedule install/uninstall --yes` attempted as root/sudo (LaunchAgents are per-user; exit `1`)
+
+When nothing matches a `clean` plan, `--json` emits `{"planned":0,...,"note":"nothing_cleanable"}` with exit code `0`.
+
+### Scheduled auto-clean (`diskhopper schedule`, macOS launchd)
+
+`diskhopper schedule` writes `~/Library/LaunchAgents/<label>.plist`, loads it with `launchctl bootstrap gui/<uid>`, and manages it for you — no manual plist editing, no hard-coded usernames:
+
+- **Safe by default**: default subcommand behavior is a preview — `install`/`uninstall` make **zero** filesystem changes and run **zero** `launchctl` commands unless `--yes` is passed (`--dry-run` previews and exits `0`). Install never runs a clean immediately (`RunAtLoad` defaults to `false` and nothing is `kickstart`ed).
+- **Trash-first by default**: defaults to `--review` only, and without `--force` every selected category (even `SAFE`) goes to **Trash**. Adding `--force` requires `--safe` and a configured Time Machine destination at install time, and the cleaner re-checks Time Machine and all protection rules at run time.
+- **Audited & logged**: every scheduled run appends per-path entries to `~/.diskhopper/audit.log` by default and writes stdout/stderr logs to `~/Library/Logs/diskhopper-auto.log` and `diskhopper-auto.err` (for custom `--label`, `~/Library/Logs/<label>.log` / `.err`).
+- **Atomic & rollback-safe**: plist XML is properly escaped, written atomically with `0644` permissions, and rolled back (previous plist restored, or new unbootstrapped plist removed) if `launchctl` fails to load it. `ProcessType` is set to `Background`.
+- **Safe process execution**: `launchctl` is spawned via `posix_spawnp` with an argument vector (never through a shell).
+- **Idempotent uninstall**: `schedule uninstall --yes` boots out the service and removes its plist; logs and audit files are left intact.
+
+Useful extras:
+```sh
+# Stable binary location so rebuilding/deleting build/ doesn't break the schedule:
+cmake --install build --prefix ~/.local
+~/.local/bin/diskhopper schedule install --yes --binary ~/.local/bin/diskhopper --interval 12h
+
+# Trigger a run right now (not run automatically on install):
+launchctl kickstart -k "gui/$(id -u)/com.diskhopper.auto"
+
+# Multiple independent schedules with separate labels:
+diskhopper schedule install --yes --label com.diskhopper.caches --review ~/Library/Caches
+
+# Remove them:
+diskhopper schedule uninstall --yes --label com.diskhopper.caches
+diskhopper schedule uninstall --yes
+```
+
+See [docs/SCHEDULING.md](docs/SCHEDULING.md) for full `status` fields, JSON schemas, and manual plist notes.
 
 ## SwiftUI macOS app
 
@@ -153,14 +210,14 @@ Home scan counts 866k items including 31.7k symlinks; the previous single-thread
 ## Layout
 
 ```
-core/          C++17 libraries (scanner, rules, classifier, cleaner, platform, safety, C bridge)
-cli/           diskhopper executable
+core/          C++17 libraries (scanner, rules, classifier, cleaner, platform + launchd schedule, safety, C bridge)
+cli/           diskhopper executable (scan, report, explain, clean, schedule)
 macos/         SwiftUI app sources, bundled logo resource, and AppBundle templates (Info.plist, AppIcon.icns)
 assets/brand/  Brand logo PNG
 scripts/       render_icon.swift (logo/.icns generator) and build_macos_app.sh (.app + DMG packager)
 rules/         (rule source data for generation)
 docs/          Design notes and scheduling guide
-tests/         core_tests (61 checks) and bridge_tests (16 checks) via CTest
+tests/         core_tests (98 checks) and bridge_tests (16 checks) via CTest
 ```
 
 ## Roadmap
@@ -170,15 +227,10 @@ tests/         core_tests (61 checks) and bridge_tests (16 checks) via CTest
 - v0.3 cleaner with Trash-first + Time Machine gate - done
 - v0.4 developer rule packs (pip/uv/brew/yarn/pnpm/bun/pods, codex/opencode/dart cache layout, .config/.docker/.netrc protection) - done
 - v0.5 SwiftUI app - done
-- v0.6 automation-ready CLI (JSON report/clean, structured refusals), launchd schedule guide, and refreshed SwiftUI UX (icon/branding, per-item selection, search, cancellable guarded scans, non-overlapping clean lists, auto-refresh, `.app`/DMG packaging) - done (see `docs/SCHEDULING.md`)
+- v0.6 automation-ready CLI (JSON report/clean, structured refusals, `diskhopper schedule` launchd wrapper), launchd schedule guide, and refreshed SwiftUI UX (icon/branding, per-item selection, search, cancellable guarded scans, non-overlapping clean lists, auto-refresh, `.app`/DMG packaging) - done (see `docs/SCHEDULING.md`)
 
 ### Next up
 
 - User config file for allow/deny paths, extra protection rules, and custom cache rules
 - Scan progress percentage / live bytes counter in the SwiftUI app and CLI
-- `diskhopper schedule install/uninstall/status` wrapper for launchd setup
 - CI build/test pipeline, versioned JSON schema, and notarized release packaging
-
-## Scheduled auto-clean (macOS launchd)
-
-See [docs/SCHEDULING.md](docs/SCHEDULING.md) for setup. Safety gates apply: REVIEW→Trash, SAFE requires Time Machine + explicit consent.

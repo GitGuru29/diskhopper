@@ -7,3 +7,7 @@ target_link_libraries(diskhopper PRIVATE
   diskhopper_cleaner
   diskhopper_platform
 )
+
+install(TARGETS diskhopper
+  RUNTIME DESTINATION bin
+)

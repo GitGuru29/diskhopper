@@ -7,6 +7,7 @@ target_link_libraries(core_tests PRIVATE
   diskhopper_cleaner
   diskhopper_scanner
   diskhopper_rules
+  diskhopper_platform
 )
 
 add_test(NAME core_tests COMMAND core_tests)

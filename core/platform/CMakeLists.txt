@@ -1,6 +1,7 @@
 add_library(diskhopper_platform STATIC
   src/UserPaths.cpp
   src/Trash.cpp
+  src/Schedule.cpp
 )
 
 target_include_directories(diskhopper_platform PUBLIC
