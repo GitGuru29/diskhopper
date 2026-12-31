@@ -175,6 +175,33 @@ void test_classification() {
               report.review["xcode-data"].bytes + report.review["xcode-derived"].bytes +
               report.review["codex-tmp"].bytes,
           "report: cleanable total is sum of rule totals");
+
+    const fs::path canonical_root = result.root;
+    std::error_code ec;
+    fs::create_directory_symlink(canonical_root / "Documents",
+                                 canonical_root / "Library/Caches/symlink_to_docs", ec);
+    dh::DirNode symlink_cache;
+    symlink_cache.path = canonical_root / "Library/Caches/symlink_to_docs";
+    symlink_cache.name = "symlink_to_docs";
+    dh::Classification described = classifier.describe(symlink_cache);
+    check(described.level == dh::SafetyLevel::Protected &&
+              described.rule_id == "prot-documents",
+          "class: describe keeps symlinked Documents PROTECTED");
+    check(classifier.is_protected(symlink_cache.path),
+          "class: is_protected agrees with describe for symlinked Documents");
+
+    dh::DirNode cache_node;
+    cache_node.path = canonical_root / "Library/Caches/some-cache";
+    cache_node.name = "some-cache";
+    check(classifier.describe(cache_node).level == dh::SafetyLevel::Review,
+          "class: describe classifies cache subtree as REVIEW");
+
+    dh::DirNode unclassified;
+    unclassified.path = canonical_root / "unclassified_dir";
+    unclassified.name = "unclassified_dir";
+    check(classifier.describe(unclassified).name == "Other" &&
+              classifier.describe(unclassified).level == dh::SafetyLevel::Protected,
+          "class: describe preserves Other tag for unclassified user data");
 }
 
 void test_cleaner() {
@@ -288,6 +315,25 @@ void test_cleaner() {
               symlink_res.items[0].note.find("symlink") != std::string::npos,
           "cleaner: symlink target refused");
     check(fs::exists(root / "loop"), "cleaner: symlink untouched (loop survives)");
+
+    fs::path cancel_target = root / "cancel_me";
+    fs::create_directories(cancel_target);
+    write_bytes(cancel_target / "cancel.dat", 256);
+    dh::Cleaner::Options cancel_options;
+    cancel_options.trash_fn = [](const fs::path&, std::string& error) {
+        error = "trash operation was canceled";
+        return false;
+    };
+    std::vector<dh::CleanupItem> cancel_items;
+    cancel_items.push_back({cancel_target, "cancel-rule", "Cancel Rule",
+                            dh::SafetyLevel::Review, 256,
+                            dh::CleanupActionKind::Trash});
+    dh::CleanupSessionResult cancel_res = dh::Cleaner::run(cancel_items, cancel_options);
+    check(cancel_res.succeeded == 0 && cancel_res.failed == 1 &&
+              cancel_res.bytes_freed == 0,
+          "cleaner: canceled/failed trash reports failure and no freed bytes");
+    check(fs::exists(cancel_target / "cancel.dat"),
+          "cleaner: canceled trash leaves target untouched");
 }
 
 }

@@ -5,10 +5,16 @@ Diskhopper enforces the same safety gates non-interactively: REVIEW → Trash, S
 ### CLI flags for automation
 - `--json` — machine-readable output for scan/report/clean (dry-run emits a planned session)
 - `--quiet` / `-q` — suppress human-readable output (errors still go to stderr)
-- `--dry-run` — plan only; no changes
+- `--dry-run` — plan only; no changes (`--yes` not required)
 - `--yes` — required to actually execute
+- `--top N` — for `clean`, caps the number of selected items (default: 10)
 
 Example dry-run as JSON: `diskhopper clean --review --top 20 --dry-run --json ~`
+
+### Exit codes and refusals
+- `0` — executed cleanly, completed a dry-run, or found nothing cleanable (`note: "nothing_cleanable"`).
+- `1` — execution failed or a safety gate refused to run. With `--json`, refusals emit `{"error":true,"code":"...","message":"...","planned":N,"planned_bytes":B}` instead of exiting silently. Refusal codes are `confirmation_required` (missing `--yes`) and `time_machine_required` (`--force` without a Time Machine destination).
+- `2` — invalid command-line arguments.
 
 ### launchd (user agent) example
 Create `~/Library/LaunchAgents/com.diskhopper.auto.plist`:

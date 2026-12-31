@@ -109,34 +109,14 @@ const CleanupRule* Classifier::best_cleanup_rule(const DirNode& node) const {
 }
 
 Classification Classifier::describe(const DirNode& node) const {
-    std::string marker;
-    if (options_.enable_project_detection && is_project_root(node, &marker)) {
-        Classification c;
+    Classification c = evaluate(node, nullptr);
+    if (c.rule_id.empty() || c.name == "Unclassified") {
         c.level = SafetyLevel::Protected;
-        c.rule_id = "project.root";
-        c.name = "Project";
-        c.reason = "Project detected (marker: " + marker + ")";
+        c.rule_id = "other";
+        c.name = "Other";
+        c.reason = "No rule matched; treated as user data.";
         c.direct_match = true;
-        return c;
     }
-
-    const CleanupRule* rule = best_cleanup_rule(node);
-    if (rule != nullptr) {
-        Classification c;
-        c.level = rule->level;
-        c.rule_id = rule->id;
-        c.name = rule->name;
-        c.reason = rule->why;
-        c.direct_match = true;
-        return c;
-    }
-
-    Classification c;
-    c.level = SafetyLevel::Protected;
-    c.rule_id = "other";
-    c.name = "Other";
-    c.reason = "No rule matched; treated as user data.";
-    c.direct_match = true;
     return c;
 }
 
@@ -147,8 +127,11 @@ Classification Classifier::evaluate(const DirNode& node,
         return *inherited;
     }
 
+    std::error_code ec;
+    std::filesystem::path resolved = std::filesystem::weakly_canonical(node.path, ec);
+    if (ec || resolved.empty()) resolved = node.path;
     for (const auto& rule : protections_) {
-        if (rule_matches(rule, node)) {
+        if (path_matches(rule, resolved)) {
             Classification c;
             c.level = SafetyLevel::Protected;
             c.rule_id = rule.id;

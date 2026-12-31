@@ -13,36 +13,66 @@ clean     remove caches; REVIEW -> Trash, SAFE -> permanent only behind gates
 
 Every path is classified on three axes, checked **again at delete time**:
 
-- **SAFE** - deterministic, regenerable (build caches, system logs). Permanent deletion is allowed only with `--force`, and only if Time Machine has a backup destination.
-- **REVIEW** - potentially removable, derive before assuming (node_modules, xcode data). Always goes to **Trash**, never permanent.
+- **SAFE** - deterministic, regenerable (build caches, system logs). Moves to **Trash** by default; permanent deletion is allowed only with `--force` and only if Time Machine has a backup destination.
+- **REVIEW** - potentially removable, review before deleting (node_modules, Xcode data, package caches). Always goes to **Trash**, never permanent.
 - **PROTECTED** - never offered for cleanup: user documents, home, system, secrets. 21 hard-coded protection roots support the policy; unclassified paths are protected by default.
 - Project trees (`.git`, `package.json`, `Cargo.toml`, ...) are detected and protected as a single unit.
 
-Deletion honors Trash-first semantics, refuses symlink targets and missing paths, re-canonicalizes nothing (the scanned tree is authoritative), and logs every session to an optional audit file. The cleaner never shells out - only direct filesystem/Cocoa APIs.
+Deletion refuses symlink targets and missing paths, re-checks protected-path rules against canonicalized paths at delete time, treats a canceled or failed Trash operation as a failure, and appends sessions to an optional audit file. The cleaner never shells out - only direct filesystem/CoreServices APIs.
 
-Nothing is ever recommended for deletion if a more-specific rule matches a protected root.
+Nothing is ever recommended for deletion if a protection rule matches.
 
 ## Build
 
 ```sh
-cmake -S . -B build
-cmake --build build
-./build/tests/core_tests      # 41 checks
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
+# or run directly:
+./build/tests/core_tests      # 57 checks
 ```
 
-Requires macOS (CoreServices), CMake >= 3.20, a C++17 compiler.
+Requires macOS (CoreServices), CMake >= 3.20, and a C++17 compiler.
 
 ## Usage
 
 ```sh
-diskhopper scan ~                    # tree of sizes, JSON with --json
-diskhopper report ~                  # SAFE / REVIEW / PROTECTED totals
-diskhopper explain ~/Downloads       # what is this path really made of
+diskhopper scan ~                    # tree of allocated sizes, JSON with --json
+diskhopper report ~                  # SAFE / REVIEW / PROTECTED totals (--json supported)
+diskhopper explain ~/Downloads       # what is this path really made of (human-readable)
 diskhopper clean --review --yes ~    # send REVIEW caches to the Trash
-diskhopper clean --safe --force --dry-run ~   # preview permanent deletes
+diskhopper clean --review --dry-run --json ~  # preview a REVIEW plan as JSON
+diskhopper clean --safe --force --dry-run ~   # preview permanent deletes of SAFE items
 ```
 
-`clean` requires an explicit category (`--safe` / `--review`), an explicit `--yes` to act, and gated `--force` for permanent deletion. SAFE items default to the Trash too. `--audit FILE` appends a per-path session log.
+### Common flags
+
+| Flag | Commands | Meaning |
+| --- | --- | --- |
+| `--depth N` | `scan` | Max tree depth to print / include in JSON (default: 2) |
+| `--top N` | `report`, `explain`, `clean` | Top entries to list; for `clean`, also caps the plan at N items (default: 10) |
+| `--threads N` | all | Scanner worker threads (default: CPU count) |
+| `--json` | `scan`, `report`, `clean` | Emit machine-readable JSON |
+| `--quiet` / `-q` | all | Suppress human-readable stdout (errors still go to stderr) |
+| `--safe` / `--review` | `clean` | Select categories to clean (at least one required) |
+| `--dry-run` | `clean` | Print/emit the plan without touching files or requiring `--yes` |
+| `--yes` | `clean` | Actually execute the plan (required unless `--dry-run`) |
+| `--force` | `clean` | Permanently delete SAFE items instead of Trash (requires Time Machine destination) |
+| `--audit FILE` | `clean` | Append a per-path session audit log to `FILE` |
+
+### `clean` exit codes and JSON refusals
+
+`clean` returns `0` only when the run succeeded (completed, dry-run, or nothing cleanable), and `1` when execution failed or a safety gate refused to run (`2` for command-line parsing errors). Refusals emit structured JSON when `--json` is set, e.g.:
+
+```json
+{"error":true,"code":"confirmation_required","message":"confirmation required; rerun with --yes to execute","planned":3,"planned_bytes":123456}
+```
+
+Refusal `code` values:
+- `confirmation_required` - missing `--yes`
+- `time_machine_required` - `--force` requested but Time Machine has no configured destination
+
+When nothing matches the plan, `--json` emits `{"planned":0,...,"note":"nothing_cleanable"}` with exit code `0`.
 
 ## Benchmarks
 
@@ -63,7 +93,7 @@ cli/      diskhopper executable
 macos/    SwiftUI app (v0.5)
 rules/    (rule source data for generation)
 docs/     (design notes)
-tests/    core_tests - 51 checks via CTest
+tests/    core_tests - 57 checks via CTest
 ```
 
 ## Roadmap
@@ -73,7 +103,15 @@ tests/    core_tests - 51 checks via CTest
 - v0.3 cleaner with Trash-first + Time Machine gate - done
 - v0.4 developer rule packs (pip/uv/brew/yarn/pnpm/bun/pods, codex/opencode/dart cache layout, .config/.docker/.netrc protection) - done
 - v0.5 SwiftUI app - done
-- v0.6 scheduled auto-clean
+- v0.6 automation-ready CLI (JSON report/clean, structured refusals) + launchd schedule guide - done (see `docs/SCHEDULING.md`)
+
+### Next up
+
+- User config file for allow/deny paths, extra protection rules, and custom cache rules
+- Scan progress reporting, cancellation, and out-of-order result guards in the SwiftUI app
+- Refresh GUI state after cleaning and confirm before permanent deletion
+- `diskhopper schedule install/uninstall/status` wrapper for launchd setup
+- CI build/test pipeline, versioned JSON schema, and notarized release packaging
 
 ## SwiftUI GUI
 

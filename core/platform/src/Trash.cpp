@@ -8,7 +8,11 @@ bool move_to_trash(const std::filesystem::path& path, std::string& error) {
     const std::string text = path.string();
     const OSStatus status = FSPathMoveObjectToTrashSync(
         text.c_str(), nullptr, kFSFileOperationDefaultOptions);
-    if (status == noErr || status == userCanceledErr) return true;
+    if (status == noErr) return true;
+    if (status == userCanceledErr) {
+        error = "trash operation was canceled: " + path.string();
+        return false;
+    }
     error = "FSPathMoveObjectToTrashSync failed with status ";
     error += std::to_string(static_cast<long>(status));
     return false;

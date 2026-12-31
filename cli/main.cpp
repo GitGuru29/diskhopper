@@ -7,6 +7,10 @@
 #include <string>
 #include <vector>
 
+#if defined(__APPLE__)
+#include <unistd.h>
+#endif
+
 #include "diskhopper/classifier/Classifier.hpp"
 #include "diskhopper/cleaner/Cleaner.hpp"
 #include "diskhopper/platform/Trash.hpp"
@@ -16,7 +20,15 @@
 
 namespace {
 
-const char* kVersion = "0.4.0";
+const char* kVersion = "0.6.0";
+
+bool stdout_is_tty() {
+#if defined(__APPLE__)
+    return ::isatty(::fileno(stdout)) != 0;
+#else
+    return false;
+#endif
+}
 
 struct Options {
     std::filesystem::path root = ".";
@@ -44,6 +56,8 @@ struct ParsedArgs {
 void print_report_json(const diskhopper::ScanResult& scan_result,
                         const diskhopper::Report& report);
 void print_clean_session_json(const diskhopper::CleanupSessionResult& result);
+void print_clean_refusal_json(const std::string& code, const std::string& message,
+                              const std::vector<diskhopper::CleanupItem>* items = nullptr);
 
 void usage() {
     std::printf(
@@ -65,7 +79,8 @@ void usage() {
         "  --depth N    Max tree depth to print (default 2)\n"
         "  --top N      Top entries to list (default 10)\n"
         "  --threads N  Scanner worker threads (default: CPU count)\n"
-        "  --json       Emit machine-readable JSON (scan only)\n"
+        "  --json       Emit machine-readable JSON (scan/report/clean)\n"
+        "  --quiet, -q  Suppress human-readable output (errors go to stderr)\n"
         "  --safe       Include SAFE items in a clean plan\n"
         "  --review     Include REVIEW items in a clean plan\n"
         "  --force      Permanently delete SAFE items (requires Time Machine)\n"
@@ -496,8 +511,8 @@ void collect_clean_items(const diskhopper::DirNode& node, bool ancestor_selected
                          std::vector<diskhopper::CleanupItem>& out) {
     const bool selected =
         node.direct_match &&
-        (node.level == diskhopper::SafetyLevel::Safe && pick_safe) |
-        (node.level == diskhopper::SafetyLevel::Review && pick_review);
+        ((node.level == diskhopper::SafetyLevel::Safe && pick_safe) ||
+         (node.level == diskhopper::SafetyLevel::Review && pick_review));
     if (selected && !ancestor_selected) {
         diskhopper::CleanupItem item;
         item.path = node.path;
@@ -601,7 +616,11 @@ bool run_clean_command(const ParsedArgs& args) {
     }
 
     if (items.empty()) {
-        if (!args.opts.quiet && !args.opts.json) {
+        if (args.opts.json) {
+            std::printf("{\"planned\":0,\"succeeded\":0,\"failed\":0,"
+                        "\"bytes_freed\":0,\"bytes_failed\":0,"
+                        "\"items\":[],\"note\":\"nothing_cleanable\"}\n");
+        } else if (!args.opts.quiet) {
             std::printf("Nothing is cleanable under '%s' with the selected rules.\n",
                         scan_result.root.string().c_str());
         }
@@ -645,24 +664,41 @@ bool run_clean_command(const ParsedArgs& args) {
         return true;
     }
     if (has_delete && !args.opts.force) {
-        if (!args.opts.quiet && !args.opts.json) {
-            std::printf("\nNo files were modified."
-                        " SAFE items require --force for permanent deletion.\n");
+        const char* msg = "SAFE items require --force for permanent deletion";
+        if (args.opts.json) {
+            print_clean_refusal_json("force_required", msg, &items);
+            std::printf("\n");
+        } else if (!args.opts.quiet) {
+            std::printf("\nNo files were modified. %s.\n", msg);
+        } else {
+            std::fprintf(stderr, "error: %s\n", msg);
         }
-        return true;
+        return false;
     }
     if (has_delete && !diskhopper::time_machine_available()) {
-        if (!args.opts.quiet && !args.opts.json) {
+        const char* msg = "Time Machine has no backup destination; refusing permanent deletion";
+        if (args.opts.json) {
+            print_clean_refusal_json("time_machine_required", msg, &items);
+            std::printf("\n");
+        } else if (!args.opts.quiet) {
             std::printf("\nRefusing permanent deletion: Time Machine has no backup destination.\n");
             std::printf("No files were modified. Add a Time Machine backup, or drop --force.\n");
+        } else {
+            std::fprintf(stderr, "error: %s\n", msg);
         }
-        return true;
+        return false;
     }
     if (!args.opts.yes) {
-        if (!args.opts.quiet && !args.opts.json) {
+        const char* msg = "confirmation required; rerun with --yes to execute";
+        if (args.opts.json) {
+            print_clean_refusal_json("confirmation_required", msg, &items);
+            std::printf("\n");
+        } else if (!args.opts.quiet) {
             std::printf("\nNo files were modified. Add --yes to execute.\n");
+        } else {
+            std::fprintf(stderr, "error: %s\n", msg);
         }
-        return true;
+        return false;
     }
 
     diskhopper::Cleaner::Options options;
@@ -731,6 +767,20 @@ void print_report_json(const diskhopper::ScanResult& scan_result,
                     static_cast<unsigned long long>(total.bytes));
     }
     std::printf("]}");
+}
+
+void print_clean_refusal_json(const std::string& code, const std::string& message,
+                              const std::vector<diskhopper::CleanupItem>* items) {
+    std::printf("{");
+    std::printf("\"error\":true,\"code\":\"%s\",\"message\":\"%s\"",
+                json_escape(code).c_str(), json_escape(message).c_str());
+    if (items != nullptr) {
+        uint64_t total = 0;
+        for (const auto& item : *items) total += item.bytes;
+        std::printf(",\"planned\":%zu,\"planned_bytes\":%llu",
+                    items->size(), static_cast<unsigned long long>(total));
+    }
+    std::printf("}");
 }
 
 void print_clean_session_json(const diskhopper::CleanupSessionResult& result) {
