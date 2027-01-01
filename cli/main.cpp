@@ -1,4 +1,5 @@
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -6,6 +7,7 @@
 #include <fstream>
 #include <map>
 #include <sstream>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -66,7 +68,8 @@ struct ParsedArgs {
 
 void print_report_json(const diskhopper::ScanResult& scan_result,
                         const diskhopper::Report& report);
-void print_clean_session_json(const diskhopper::CleanupSessionResult& result);
+void print_clean_session_json(const diskhopper::CleanupSessionResult& result,
+                            bool dry_run = false);
 void print_clean_refusal_json(const std::string& code, const std::string& message,
                               const std::vector<diskhopper::CleanupItem>* items = nullptr);
 
@@ -726,9 +729,11 @@ bool run_clean_command(const ParsedArgs& args) {
 
     if (items.empty()) {
         if (args.opts.json) {
-            std::printf("{\"planned\":0,\"succeeded\":0,\"failed\":0,"
+            std::printf("{\"schema_version\":1,\"action\":\"clean\",\"dry_run\":%s,"
+                        "\"planned\":0,\"succeeded\":0,\"failed\":0,"
                         "\"bytes_freed\":0,\"bytes_failed\":0,"
-                        "\"items\":[],\"note\":\"nothing_cleanable\"}\n");
+                        "\"items\":[],\"note\":\"nothing_cleanable\"}\n",
+                        args.opts.dry_run ? "true" : "false");
         } else if (!args.opts.quiet) {
             std::printf("Nothing is cleanable under '%s' with the selected rules.\n",
                         scan_result.root.string().c_str());
@@ -765,7 +770,7 @@ bool run_clean_command(const ParsedArgs& args) {
                 ir.note = "dry-run";
                 dr.items.push_back(ir);
             }
-            print_clean_session_json(dr);
+            print_clean_session_json(dr, true);
             std::printf("\n");
         } else if (!args.opts.quiet) {
             std::printf("\nNo files were modified. (dry run)\n");
@@ -834,6 +839,7 @@ bool run_clean_command(const ParsedArgs& args) {
 void print_report_json(const diskhopper::ScanResult& scan_result,
                         const diskhopper::Report& report) {
     std::printf("{");
+    std::printf("\"schema_version\":1,\"action\":\"report\",");
     std::printf("\"root\":\"%s\",", json_escape(scan_result.root.string()).c_str());
     std::printf("\"allocated\":%llu,\"files\":%llu,\"dirs\":%llu,\"symlinks\":%llu,\"errors\":%llu,",
                 static_cast<unsigned long long>(scan_result.allocated),
@@ -881,6 +887,7 @@ void print_report_json(const diskhopper::ScanResult& scan_result,
 void print_clean_refusal_json(const std::string& code, const std::string& message,
                               const std::vector<diskhopper::CleanupItem>* items) {
     std::printf("{");
+    std::printf("\"schema_version\":1,\"action\":\"clean\",\"dry_run\":false,");
     std::printf("\"error\":true,\"code\":\"%s\",\"message\":\"%s\"",
                 json_escape(code).c_str(), json_escape(message).c_str());
     if (items != nullptr) {
@@ -892,8 +899,11 @@ void print_clean_refusal_json(const std::string& code, const std::string& messag
     std::printf("}");
 }
 
-void print_clean_session_json(const diskhopper::CleanupSessionResult& result) {
+void print_clean_session_json(const diskhopper::CleanupSessionResult& result,
+                            bool dry_run) {
     std::printf("{");
+    std::printf("\"schema_version\":1,\"action\":\"clean\",\"dry_run\":%s,",
+                dry_run ? "true" : "false");
     std::printf("\"planned\":%zu,\"succeeded\":%zu,\"failed\":%zu,",
                 result.planned, result.succeeded, result.failed);
     std::printf("\"bytes_freed\":%llu,\"bytes_failed\":%llu,",
@@ -972,7 +982,7 @@ std::string read_text_file(const std::filesystem::path& path) {
 
 int schedule_invalid(const Options& opts, const std::string& message) {
     if (opts.json) {
-        std::printf("{\"error\":true,\"code\":\"invalid_argument\",\"message\":\"%s\"}\n",
+        std::printf("{\"schema_version\":1,\"action\":\"schedule\",\"error\":true,\"code\":\"invalid_argument\",\"message\":\"%s\"}\n",
                     json_escape(message).c_str());
     } else {
         std::fprintf(stderr, "error: %s\n", message.c_str());
@@ -983,7 +993,7 @@ int schedule_invalid(const Options& opts, const std::string& message) {
 int schedule_runtime_error(const Options& opts, const std::string& action,
                            const std::string& code, const std::string& message) {
     if (opts.json) {
-        std::printf("{\"action\":\"%s\",\"applied\":false,\"error\":true,\"code\":\"%s\","
+        std::printf("{\"schema_version\":1,\"action\":\"%s\",\"applied\":false,\"error\":true,\"code\":\"%s\","
                     "\"message\":\"%s\"}\n",
                     json_escape(action).c_str(), json_escape(code).c_str(),
                     json_escape(message).c_str());
@@ -1082,7 +1092,7 @@ int run_schedule_command(const ParsedArgs& args, const char* argv0) {
         if (opts.json) {
             std::string last_exit = "null";
             if (st.has_last_exit_code) last_exit = std::to_string(st.last_exit_code);
-            std::printf("{\"action\":\"status\",\"label\":\"%s\",\"plist_path\":\"%s\","
+            std::printf("{\"schema_version\":1,\"action\":\"status\",\"label\":\"%s\",\"plist_path\":\"%s\","
                         "\"plist_exists\":%s,\"loaded\":%s,\"running\":%s,\"pid\":%lld,"
                         "\"last_exit_code\":%s,\"interval_seconds\":%llu,\"run_at_load\":%s,"
                         "\"program_arguments\":%s,\"stdout_log\":\"%s\",\"stderr_log\":\"%s\","
@@ -1176,7 +1186,7 @@ int run_schedule_command(const ParsedArgs& args, const char* argv0) {
         }
 
         if (opts.json) {
-            std::printf("{\"action\":\"uninstall\",\"applied\":%s,\"ok\":%s,"
+            std::printf("{\"schema_version\":1,\"action\":\"uninstall\",\"applied\":%s,\"ok\":%s,"
                         "\"label\":\"%s\",\"plist_path\":\"%s\",\"changed\":%s,"
                         "\"plist_removed\":%s,\"was_loaded\":%s,\"steps\":%s,\"commands\":%s",
                         res.applied ? "true" : "false", res.ok ? "true" : "false",
@@ -1277,7 +1287,7 @@ int run_schedule_command(const ParsedArgs& args, const char* argv0) {
 
     if (!want_apply) {
         if (opts.json) {
-            std::printf("{\"action\":\"install\",\"applied\":false,\"dry_run\":true,"
+            std::printf("{\"schema_version\":1,\"action\":\"install\",\"applied\":false,\"dry_run\":true,"
                         "\"label\":\"%s\",\"plist_path\":\"%s\","
                         "\"interval_seconds\":%u,\"top\":%d,\"review\":%s,\"safe\":%s,"
                         "\"force\":%s,\"run_at_load\":%s,\"target\":\"%s\",\"audit\":\"%s\","
@@ -1332,7 +1342,7 @@ int run_schedule_command(const ParsedArgs& args, const char* argv0) {
     const diskhopper::ScheduleActionResult res =
         diskhopper::install_schedule(spec, paths, true);
     if (opts.json) {
-        std::printf("{\"action\":\"install\",\"applied\":%s,\"ok\":%s,\"label\":\"%s\","
+        std::printf("{\"schema_version\":1,\"action\":\"install\",\"applied\":%s,\"ok\":%s,\"label\":\"%s\","
                     "\"plist_path\":\"%s\",\"plist_written\":%s,\"was_loaded\":%s,"
                     "\"interval_seconds\":%u,\"program_arguments\":%s,\"steps\":%s,"
                     "\"commands\":%s",
@@ -1413,9 +1423,33 @@ int main(int argc, char** argv) {
     const auto start = std::chrono::steady_clock::now();
     diskhopper::Scanner::Options scan_options;
     scan_options.threads = static_cast<size_t>(args.opts.threads);
-    diskhopper::ScanResult result = scanner.scan(args.opts.root, scan_options);
+    std::atomic<uint64_t> progress_files{0};
+    std::atomic<uint64_t> progress_bytes{0};
+    std::atomic<uint64_t> progress_dirs{0};
+    auto last_progress = std::chrono::steady_clock::now();
+    std::mutex progress_mu;
+    auto on_file = [&](const diskhopper::FileEntry& entry) {
+        progress_files.fetch_add(1, std::memory_order_relaxed);
+        progress_bytes.fetch_add(entry.allocated, std::memory_order_relaxed);
+        if (args.opts.json || args.opts.quiet) return;
+        auto now = std::chrono::steady_clock::now();
+        std::lock_guard<std::mutex> lock(progress_mu);
+        if (now - last_progress < std::chrono::milliseconds(250)) return;
+        last_progress = now;
+        const double secs = std::chrono::duration<double>(now - start).count();
+        const uint64_t f = progress_files.load(std::memory_order_relaxed);
+        const uint64_t b = progress_bytes.load(std::memory_order_relaxed);
+        std::fprintf(stderr, "\rScanning... %llu files, %s allocated (%.1fs)   ",
+                     static_cast<unsigned long long>(f), human(b).c_str(), secs);
+        std::fflush(stderr);
+    };
+    diskhopper::ScanResult result = scanner.scan(args.opts.root, scan_options, on_file);
     const auto end = std::chrono::steady_clock::now();
     const double seconds = std::chrono::duration<double>(end - start).count();
+    if (!args.opts.json && !args.opts.quiet) {
+        std::fprintf(stderr, "\r%-78s\r", "");
+        std::fflush(stderr);
+    }
 
     if (!result.tree) {
         std::fprintf(stderr, "error: unable to scan '%s'\n", args.opts.root.c_str());
@@ -1454,8 +1488,18 @@ int main(int argc, char** argv) {
     }
 
     if (args.opts.json) {
+        std::printf("{\"schema_version\":1,\"action\":\"scan\",\"root\":\"%s\",\"apparent\":%llu,\"allocated\":%llu,"
+                    "\"files\":%llu,\"dirs\":%llu,\"symlinks\":%llu,\"errors\":%llu,\"seconds\":%.6f,\"tree\":",
+                    json_escape(result.root.string()).c_str(),
+                    static_cast<unsigned long long>(result.apparent),
+                    static_cast<unsigned long long>(result.allocated),
+                    static_cast<unsigned long long>(result.stats.file_count),
+                    static_cast<unsigned long long>(result.stats.dir_count),
+                    static_cast<unsigned long long>(result.stats.symlink_count),
+                    static_cast<unsigned long long>(result.stats.errors),
+                    seconds);
         print_json(*result.tree, args.opts.max_depth);
-        std::printf("\n");
+        std::printf("}\n");
         return 0;
     }
 
