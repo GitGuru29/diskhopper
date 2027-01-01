@@ -233,6 +233,31 @@ extension DiskhopperModel {
         }
     }
 
+    func revealSchedulePlist() {
+        let path = scheduleStatus?.plistPath ?? (NSHomeDirectory() + "/Library/LaunchAgents/\(kScheduleLabel).plist")
+        if FileManager.default.fileExists(atPath: path) {
+            NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
+        } else {
+            scheduleNotice = "No schedule plist found yet. Enable the schedule to create it."
+            scheduleError = nil
+        }
+    }
+
+    func revealScheduleLogs() {
+        let out = NSHomeDirectory() + "/Library/Logs/diskhopper-auto.log"
+        let err = NSHomeDirectory() + "/Library/Logs/diskhopper-auto.err"
+        let fm = FileManager.default
+        var urls: [URL] = []
+        if fm.fileExists(atPath: out) { urls.append(URL(fileURLWithPath: out)) }
+        if fm.fileExists(atPath: err) { urls.append(URL(fileURLWithPath: err)) }
+        if urls.isEmpty {
+            scheduleNotice = "No schedule log files yet — they appear after the first scheduled run."
+            scheduleError = nil
+        } else {
+            NSWorkspace.shared.activateFileViewerSelecting(urls)
+        }
+    }
+
     func copyCliPathExport() {
         let snippet = "export PATH=\"$HOME/.local/bin:$PATH\""
         NSPasteboard.general.clearContents()

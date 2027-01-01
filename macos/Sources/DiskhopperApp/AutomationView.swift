@@ -7,6 +7,8 @@ struct AutomationView: View {
     @State private var confirmEnable = false
     @State private var confirmDisable = false
 
+    @State private var customIntervalText: String = "2h"
+
     private let intervalOptions: [(label: String, seconds: UInt32)] = [
         ("1 hour", 3600),
         ("6 hours", 21600),
@@ -182,6 +184,30 @@ struct AutomationView: View {
             .disabled(model.isScheduleBusy)
 
             HStack(spacing: 8) {
+                Text("Custom interval:")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                TextField("e.g. 30m, 2h, 7d", text: $customIntervalText)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(width: 140)
+                    .disabled(model.isScheduleBusy)
+                Button("Apply") {
+                    if let seconds = Self.parseInterval(customIntervalText) {
+                        model.scheduleInterval = seconds
+                        model.scheduleError = nil
+                    } else {
+                        model.scheduleError = "Invalid interval. Use seconds or s/m/h/d (minimum 5 minutes), e.g. 30m, 12h, 7d."
+                    }
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isScheduleBusy)
+                Text("Current: \(DiskhopperModel.describeInterval(model.scheduleInterval))")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
+            }
+
+            HStack(spacing: 8) {
                 Text("Folder:")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -302,9 +328,14 @@ struct AutomationView: View {
 
                 Spacer()
 
-                Button("Audit log") { model.revealScheduleAuditLog() }
-                    .buttonStyle(.link)
-                    .font(.caption)
+                Menu("Logs & files") {
+                    Button("Reveal audit log") { model.revealScheduleAuditLog() }
+                    Button("Reveal plist") { model.revealSchedulePlist() }
+                    Button("Reveal log files") { model.revealScheduleLogs() }
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .font(.caption)
             }
         }
         .cardStyle()
@@ -406,6 +437,21 @@ struct AutomationView: View {
             return intervalOptions
         }
         return intervalOptions + [(DiskhopperModel.describeInterval(model.scheduleInterval), model.scheduleInterval)]
+    }
+
+    static func parseInterval(_ raw: String) -> UInt32? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !s.isEmpty else { return nil }
+        let (numStr, mult): (String, UInt64)
+        if s.hasSuffix("s") { numStr = String(s.dropLast()); mult = 1 }
+        else if s.hasSuffix("m") { numStr = String(s.dropLast()); mult = 60 }
+        else if s.hasSuffix("h") { numStr = String(s.dropLast()); mult = 3600 }
+        else if s.hasSuffix("d") { numStr = String(s.dropLast()); mult = 86400 }
+        else { numStr = s; mult = 1 }
+        guard let n = UInt64(numStr), n > 0 else { return nil }
+        let seconds = n * mult
+        guard seconds >= 300 && seconds <= UInt64(UInt32.max) else { return nil }
+        return UInt32(seconds)
     }
 
     private var safetyStrip: some View {
