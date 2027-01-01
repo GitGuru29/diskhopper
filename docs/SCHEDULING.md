@@ -125,7 +125,7 @@ Generated `ProgramArguments` look like:
 Because `--yes` is baked into the plist, every gate that protects against unattended runs is enforced **before** the plist is written (explicit `--yes` on install, Time Machine gate for `--force`, and per-run Time Machine + protection re-checks).
 
 Related `clean` flags for manual automation:
-- `--json` — machine-readable output for scan/report/clean (dry-run emits a planned session)
+- `--json` — machine-readable output for scan/report/clean/schedule (dry-run emits a planned session); JSON payloads include `schema_version: 1` and an `action` field
 - `--quiet` / `-q` — suppress human-readable output (errors/refusals still go to stderr; `--json` overrides `--quiet`)
 - `--dry-run` — plan only; no changes (`--yes` not required)
 - `--top N` — for `clean`, caps the number of selected items (default: 10)

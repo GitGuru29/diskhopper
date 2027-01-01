@@ -214,8 +214,9 @@ Outputs:
 - **Automation tab** (always visible at the top, even before scanning finishes):
   - **Command-line tool card**: shows the bundled CLI path, whether `~/.local/bin/diskhopper` is linked, and whether `~/.local/bin` appears on your `PATH`; buttons to **Install CLI** / **Re-link CLI**, **Remove Link** (removes only the symlink), and **Copy PATH command**.
   - **Automatic cleanup (launchd) card**: live status badge (`Off`, `Enabled`, `Running`, or `Not loaded` when a plist exists on disk but isn't loaded), last exit code, parsed target/interval/categories/top-N/mode, and warnings (e.g. `--force` enabled, missing binary or target folder, unloaded plist).
-  - **Schedule settings**: interval presets (1h, 6h, 12h, Daily, Weekly — and displays any custom interval already in the plist), target folder (default `~`, with Browse or `Use scan path`), `REVIEW` and `SAFE` checkboxes, per-run item cap, `RunAtLoad` toggle (off by default; label explains it runs immediately on load as well as at login), and a `Permanently delete SAFE items` toggle that is disabled unless Time Machine has a backup destination.
+  - **Schedule settings**: interval presets (1h, 6h, 12h, Daily, Weekly — and displays any custom interval already in the plist) plus a **custom interval** field (`30m`, `2h`, `7d` or seconds, minimum 5 minutes), target folder (default `~`, with Browse or `Use scan path`), `REVIEW` and `SAFE` checkboxes, per-run item cap, `RunAtLoad` toggle (off by default; label explains it runs immediately on load as well as at login), and a `Permanently delete SAFE items` toggle that is disabled unless Time Machine has a backup destination.
   - **Confirmed, non-surprising actions**: Enable/Update and Disable & Remove both show a confirmation dialog spelling out folder, interval, categories, Trash vs permanent behavior, binary path, and whether a run starts immediately. Enabling bootstraps `com.diskhopper.auto` via the C bridge (`dh_schedule_install`) without kickstarting a run (unless `RunAtLoad` is on, which launchd runs on load). **Run Now** is a separate, explicit button (`dh_schedule_kickstart` → `launchctl kickstart -k`). **Disable & Remove** (`dh_schedule_uninstall`) boots out the agent and removes its plist while keeping logs and audit history.
+  - **Logs & files** menu: Reveal audit log, plist, or schedule log files in Finder.
   - The GUI never edits plists by hand: it calls the C bridge schedule API (`dh_schedule_manager_*`, `dh_schedule_status`, `dh_schedule_install`, `dh_schedule_uninstall`) which shares the exact `Schedule.cpp` implementation, validation, and rollback logic used by `diskhopper schedule`.
 
 The CLI and the C++ `Schedule` backend remain the canonical reference for all safety invariants.
@@ -256,5 +257,6 @@ tests/         core_tests (98 checks) and bridge_tests (38 checks) via CTest
 ### Next up
 
 - User config file for allow/deny paths, extra protection rules, and custom cache rules
-- Scan progress percentage / live bytes counter in the SwiftUI app and CLI
-- CI build/test pipeline, versioned JSON schema, and notarized release packaging
+- Richer scan progress (percent / live bytes) in the SwiftUI app; CLI now prints a live stderr progress line (files + allocated bytes) during scans
+- Run and badge the GitHub Actions CI workflow (`.github/workflows/ci.yml`) on PRs/main; keep JSON schema stable (`schema_version: 1` + `action` on scan/report/clean/schedule JSON)
+- Notarized/Developer ID release packaging (helper script: `scripts/notarize_macos_app.sh`; requires Apple Developer ID + notarization profile)
