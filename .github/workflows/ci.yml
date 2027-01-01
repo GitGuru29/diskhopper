@@ -1,0 +1,36 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  build-test:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Show tool versions
+        run: |
+          sw_vers
+          cmake --version
+          swift --version
+
+      - name: Configure (CMake)
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build C++ targets
+        run: cmake --build build -j 4
+
+      - name: C++ tests (CTest)
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Build SwiftUI app
+        run: swift build -c release --product DiskhopperApp
+
+      - name: CLI smoke test
+        run: |
+          ./build/cli/diskhopper --version
+          ./build/cli/diskhopper schedule status --json
+          ./build/cli/diskhopper scan --json --depth 0 --top 1 /tmp >/dev/null
